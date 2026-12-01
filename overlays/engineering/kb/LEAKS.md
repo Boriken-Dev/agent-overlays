@@ -76,6 +76,30 @@ infrastructure rules and attribution trailers cannot be exempted. Exempted
 hits, in files and in commit messages, leave the verdict and are still
 counted, one `EXEMPT <file>: N <class>` line per file.
 
+### A repository that implements the public `.agents` convention
+
+Some repositories read or describe an agent's project folder (`.agents/skills`, `.agents/AGENTS.md`,
+`.agents/AGENTS.local.md`, `.agents/mcp_config.json`, `.agents/hooks.json`) in their source, tests, vectors and docs. Dozens
+of standing hits would hide a real private path, so such a repository commits `.leak-check-allow` at its root. It is TOML,
+committed (unlike `.agents/leak-check.toml`) so a reviewer sees the allowance, and each entry carries a reason:
+
+```toml
+[[allow]]
+files   = ["src/**", "tests/**", "docs/guide.md"]
+phrases = [".agents", ".agents/skills", ".agents/AGENTS.md"]
+reason  = "the program discovers a project's skills and AGENTS.md in its .agents folder"
+```
+
+- An occurrence is allowed only when its file matches a `files` glob (`**` crosses directories, `*` does not) AND its text, `.agents`
+  plus the one name after it, equals a listed phrase. `.agents` alone allows the bare folder name.
+- The private store is never allowable, in any file: `plans`, `scratch`, `references`, `kb`, `findings`, `decisions`, `tools`,
+  `bin`, `overlays` (and `reviews`, `assets`, `flows`, `ideas`, `research`, `notes`, `TODO`), or a `.agents/` followed by a
+  glob or brace. A phrase naming one, an entry with no `files`, `phrases` or `reason`, or a phrase that is not `.agents` or
+  `.agents/<name>` is exit 2. A line with one allowed and one private occurrence is still a hit.
+- Nothing is silent: the report prints `ALLOWED <n> by entry <k>: <reason>` and warns `STALE` for each phrase that matched
+  nothing, so an allowance that outlives its code is noticed. Commit messages are not affected.
+- A fixture that names a private folder (`.agents/kb` as a test directory) is a hit; rename the fixture rather than allow it.
+
 ## When
 
 - before every handoff that commits or edits public-facing text;

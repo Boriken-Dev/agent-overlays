@@ -15,6 +15,15 @@ $AGENTS_PYTHON -I $ENGINEERING_OVERLAY_ROOT/skills/leak-check/leak_check.py --he
 
 When the overlay's `[scripts]` launcher is on `PATH`, invoke `leak-check` directly.
 
+## Public `.agents` convention
+
+A repository that implements the public agent-folder convention (reads `.agents/skills`, `.agents/AGENTS.md`, ...) commits
+`.leak-check-allow`: `[[allow]]` tables of `files` globs, exact `phrases` (`.agents/skills`, `.agents`, ...) and a required
+`reason`. An occurrence is allowed only when both its file and its text match; a private-store folder (`plans`, `scratch`,
+`references`, `kb`, `findings`, `decisions`, `tools`, `bin`, `overlays`, ...) is never allowable and a phrase naming one is exit 2.
+The report prints `ALLOWED <n> by entry <k>` and warns `STALE` for a phrase that matched nothing. Full rules:
+`kb/LEAKS.md`.
+
 ## History scan
 
 `leak-check-history` (`skills/leak-check/leak_check_history.py`) scans the whole history of every repository under a directory, not the

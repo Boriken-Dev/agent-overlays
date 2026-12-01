@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- engineering: a repository that implements the public `.agents` convention commits a `.leak-check-allow` naming, per file
+  glob and exact phrase (`.agents/skills`, `.agents/AGENTS.md`, the bare folder, ...), which occurrences of `.agents` are not
+  leaks, each entry with a required reason. A path into the private store is never allowed, the report counts what each entry
+  allowed, and a phrase that matched nothing is reported stale.
 - engineering: `leak-check --gate` fails a scan in which a class of pattern did not run (INCOMPLETE) instead of passing it, and
   `--install-hook pre-push|pre-commit` writes a git hook that runs the gate (skipped by `--no-verify` or
   `AGENTS_LEAK_CHECK_GATE=off`, which it logs; a hook it did not write is never replaced).
