@@ -71,6 +71,25 @@ A path into the private store (``.agents/`` followed by ``plans``, ``findings``,
 a file matching an ``allow`` glob (``**`` crosses directories, ``*`` does not, a trailing ``/`` means everything
 below it): a tool that keeps its own files in a directory of that name may describe it there.
 
+Public `.agents` convention: ``.leak-check-allow``
+--------------------------------------------------
+A repository that implements the public agent-folder convention (it reads ``.agents/skills``,
+``.agents/AGENTS.md``, ``.agents/mcp_config.json``, ...) names that in its source, tests and docs. It says so in a
+COMMITTED ``.leak-check-allow`` at its root (TOML), one ``[[allow]]`` table per justification::
+
+    [[allow]]
+    files   = ["src/**", "tests/**", "docs/*.md"]                  # globs, as `[agents_paths] allow`
+    phrases = [".agents/skills", ".agents/AGENTS.md", ".agents"]   # exact; `.agents` alone is the bare folder name
+    reason  = "the project reads an agent's project folder"        # required
+
+An occurrence of ``.agents`` (with the one path segment after it) is allowed only when its file matches a ``files`` glob
+AND its text equals one of the entry's ``phrases``. An occurrence naming a private-store folder (``plans``, ``scratch``,
+``references``, ``kb``, ``findings``, ``decisions``, ``tools``, ``bin``, ``overlays``, ``reviews``, ``assets``, ``flows``,
+``ideas``, ``research``, ``notes``, ``TODO``), or followed by a glob or brace, is never allowed: a phrase naming one is
+exit 2, as is an entry with no ``files``, ``phrases`` or ``reason``. The report counts what each entry allowed
+(``ALLOWED <n> by entry <k>: <reason>``) and warns ``STALE`` for a phrase that matched nothing. Commit messages are not
+affected.
+
 The pattern file
 ----------------
 ``$AGENTS_AUDIT_PATTERNS``, else ``audit_patterns.local.json`` in the agent
@@ -157,7 +176,8 @@ EXIT_CANNOT_CHECK = 3
 OPTOUT_NAME = ".leak-check-ships-nowhere"
 
 # Files that legitimately name what this tool hunts for.
-SKIP_NAMES = {".gitignore", OPTOUT_NAME}
+ALLOW_NAME = ".leak-check-allow"
+SKIP_NAMES = {".gitignore", OPTOUT_NAME, ALLOW_NAME}
 
 # Evidence, at the tree root, that something packages it. Cargo is handled
 # separately: a `[workspace]`-only manifest publishes nothing itself.
@@ -578,6 +598,109 @@ def load_agents_paths(repo: Path) -> list[str] | None:
     return allow
 
 
+# Folders of the private store: no allow entry may name one, in any file.
+NEVER_ALLOWED = frozenset((
+    "plans", "scratch", "references", "kb", "findings", "decisions", "tools", "bin", "overlays", "reviews",
+    "assets", "flows", "ideas", "research", "notes", "todo"))
+# `.agents`, then optionally a separator and one path segment.
+OCCURRENCE_RE = re.compile(r"\.agents(?:[/\\]([\w.-]*))?")
+# What may follow a bare `.agents/`: anything else (`{kb}`, `*`, `$VAR`) could stand for a private folder.
+BARE_TAIL_OK = set(" \t\"'`),;:.>]")
+PHRASE_RE = re.compile(r"\.agents(?:/[\w.-]+)?\Z")
+
+
+def never_allowed(segment: str) -> bool:
+    return segment.split(".")[0].lower() in NEVER_ALLOWED
+
+
+class AllowEntry:
+    def __init__(self, files: list[str], phrases: list[str], reason: str) -> None:
+        self.files = [glob_regex(g) for g in files]
+        self.phrases = phrases
+        self.reason = reason
+        self.used = {p: 0 for p in phrases}
+
+    def count(self) -> int:
+        return sum(self.used.values())
+
+
+class AllowFile:
+    """The committed `.leak-check-allow`: which occurrences of `.agents` are the public convention."""
+
+    def __init__(self, path: Path, entries: list[AllowEntry]) -> None:
+        self.path = path
+        self.entries = entries
+
+    def unallowed(self, rel: str, line: str) -> int:
+        """Occurrences of `.agents` in `line` that no entry allows; allowed ones are counted on their entry."""
+        rel = rel.replace("\\", "/")
+        left = 0
+        for m in AGENTS_RE.finditer(line):
+            occ = OCCURRENCE_RE.match(line, m.start())
+            segment = occ.group(1)
+            phrase: str | None
+            if segment is None:
+                phrase = ".agents"
+            else:
+                segment = segment.rstrip(".")
+                if segment:
+                    phrase = None if never_allowed(segment) else ".agents/" + segment
+                else:  # `.agents/` alone: the folder, unless something follows that could be a name
+                    tail = line[occ.end():occ.end() + 1]
+                    phrase = ".agents" if (not tail or tail in BARE_TAIL_OK) else None
+            entry = None
+            if phrase is not None:
+                entry = next((e for e in self.entries
+                              if phrase in e.used and any(g.match(rel) for g in e.files)), None)
+            if entry is None:
+                left += 1
+            else:
+                entry.used[phrase] += 1
+        return left
+
+
+def load_allow(repo: Path) -> AllowFile | None:
+    """`.leak-check-allow` at the target or its git top level; UsageError when it is malformed."""
+    candidates = [repo / ALLOW_NAME]
+    top = git_toplevel(repo)
+    if top is not None and top != repo:
+        candidates.append(top / ALLOW_NAME)
+    path = next((c for c in candidates if c.is_file()), None)
+    if path is None:
+        return None
+    if _toml is None:
+        raise UsageError("%s cannot be read: no TOML parser (Python below 3.11 needs tomli)" % path)
+    try:
+        data = _toml.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:
+        raise UsageError("%s could not be read (%s)" % (path, exc)) from None
+    raw = data.get("allow")
+    if set(data) != {"allow"} or not isinstance(raw, list) or not raw \
+            or not all(isinstance(e, dict) for e in raw):
+        raise UsageError("%s: expected one or more [[allow]] tables and nothing else" % path)
+    entries: list[AllowEntry] = []
+    for i, e in enumerate(raw, 1):
+        where = "%s: [[allow]] #%d" % (path, i)
+        if set(e) - {"files", "phrases", "reason"}:
+            raise UsageError("%s takes only `files`, `phrases` and `reason`" % where)
+        files, phrases, reason = e.get("files"), e.get("phrases"), e.get("reason")
+        for key, val in (("files", files), ("phrases", phrases)):
+            if not isinstance(val, list) or not val or not all(isinstance(x, str) and x for x in val):
+                raise UsageError("%s: `%s` must be a non-empty list of strings" % (where, key))
+        if not isinstance(reason, str) or not reason.strip():
+            raise UsageError("%s: `reason` is required: an allowance with no recorded reason is a silent exemption"
+                             % where)
+        phrases = [p.replace("\\", "/") for p in phrases]
+        for p in phrases:
+            if not PHRASE_RE.match(p):
+                raise UsageError("%s: phrase %r must be `.agents` or `.agents/<one name>`" % (where, p))
+            if p != ".agents" and never_allowed(p.split("/", 1)[1]):
+                raise UsageError("%s: phrase %r names a folder of the private store, which is never allowed"
+                                 % (where, p))
+        entries.append(AllowEntry(files, phrases, reason.strip()))
+    return AllowFile(path, entries)
+
+
 def glob_regex(pattern: str) -> re.Pattern:
     """`**` crosses directories, `*` and `?` do not, a trailing `/` means everything below it."""
     if pattern.endswith("/"):
@@ -776,8 +899,11 @@ def scan_tree(repo: Path, files: list[str], plan_re, generic_re,
               allowlist: list[str] | None = None,
               infra: list[tuple[str, re.Pattern]] | None = None,
               own: list[str] | None = None,
-              agents_allow: list[str] | None = None):
+              agents_allow: list[str] | None = None,
+              allow: AllowFile | None = None):
     """(hits, warnings, files read, files skipped).
+
+    `allow` is the committed `.leak-check-allow` (`load_allow`); it counts what it allows on its entries.
 
     `agents_allow` is `[agents_paths] allow` (None: the ordinary rule, see `load_agents_paths`).
 
@@ -823,7 +949,12 @@ def scan_tree(repo: Path, files: list[str], plan_re, generic_re,
                     hits.append("%s: internal infra [%s] %r"
                                 % (where, rule_id, match.group(0)))
             if agents_reference(path.name, line):
-                if agents_allow is not None and PRIVATE_STORE_RE.search(line):
+                shown = line
+                if path.name in MANIFEST_NAMES:
+                    shown = AGENTS_EXCLUSION_RE.sub("", line)
+                if allow is not None and allow.unallowed(rel, shown) == 0:
+                    pass
+                elif agents_allow is not None and PRIVATE_STORE_RE.search(line):
                     hits.append("%s: %s" % (where, PRIVATE_STORE_HIT))
                 elif not any(rx.match(rel.replace("\\", "/")) for rx in allow_res):
                     hits.append("%s: .agents path" % where)
@@ -960,9 +1091,17 @@ class LeakCheck(LoggingArgs, Cmd):
         except UsageError as exc:
             print("exempt:   UNUSABLE -- %s" % exc, file=sys.stderr)
             return EXIT_USAGE
+        try:
+            allow = load_allow(repo)
+        except UsageError as exc:
+            print("allow:    UNUSABLE -- %s" % exc, file=sys.stderr)
+            return EXIT_USAGE
+        if allow is not None:
+            print("allow:    %d entr%s from %s" % (len(allow.entries), "y" if len(allow.entries) == 1 else "ies",
+                                                    allow.path))
         hits, warnings, read, skipped = scan_tree(
             repo, files, alternation(distinctive), alternation(generic),
-            personal, allowlist, infra, own=own, agents_allow=agents_allow)
+            personal, allowlist, infra, own=own, agents_allow=agents_allow, allow=allow)
         commit_hits: list[tuple[str, str, str]] = []
         commits = checked = 0
         if is_git_worktree(repo):
@@ -986,6 +1125,18 @@ class LeakCheck(LoggingArgs, Cmd):
         for sha, kind, text in commit_hits:
             print("%scommit %s: %s %r" % (tag, sha, kind, text))
         self._print_exempted(exempted)
+        allowed_total = 0
+        if allow is not None:
+            for k, entry in enumerate(allow.entries, 1):
+                if entry.count():
+                    allowed_total += entry.count()
+                    print("ALLOWED %d by entry %d: %s (%s)" % (
+                        entry.count(), k, entry.reason,
+                        ", ".join("%s x%d" % (p, n) for p, n in entry.used.items() if n)))
+                for p, n in entry.used.items():
+                    if not n:
+                        warnings.append("STALE %s: entry %d phrase %r matched nothing in its files"
+                                        % (allow.path.name, k, p))
         for line in warnings:
             print("WARN %s%s" % (tag, line))
         if optout_state == "refused":
@@ -1017,6 +1168,9 @@ class LeakCheck(LoggingArgs, Cmd):
         if warnings:
             suffix += " [%d warning%s]" % (len(warnings), "" if len(warnings) == 1 else "s")
         suffix += self._exempt_suffix(exempted)
+        if allowed_total:
+            suffix += " [%d occurrence%s allowed by %s]" % (
+                allowed_total, "" if allowed_total == 1 else "s", ALLOW_NAME)
         if empty:
             suffix += " [INCOMPLETE: %s not checked]" % ", ".join(empty)
         if total and optout_state == "honoured":

@@ -836,6 +836,102 @@ class AgentsPathsRule(Base):
         self.assertEqual(code, leak_check.EXIT_USAGE, out)
 
 
+class PublicConventionAllowFile(Base):
+    """`.leak-check-allow`: the public `.agents` convention, per file glob and exact phrase; the private store never."""
+
+    ALLOW = (
+        "[[allow]]\n"
+        'files = ["src/**", "docs/*.md"]\n'
+        'phrases = ["%(n)s/skills", "%(n)s/AGENTS.md", "%(n)s"]\n'
+        'reason = "the project reads an agent project folder"\n'
+    ) % {"n": NOTES}
+
+    def crate(self, *files: tuple[str, str], allow: str | None = None) -> Path:
+        crate = self.repo((".gitignore", NOTES + "\n"), *files)
+        write(crate / leak_check.ALLOW_NAME, self.ALLOW if allow is None else allow)
+        return crate
+
+    def usage(self, crate: Path) -> str:
+        code, out = run(str(crate), "--plans", str(self.empty_plans()), stderr=True)
+        self.assertEqual(code, leak_check.EXIT_USAGE, out)
+        return out
+
+    def test_a_public_phrase_in_an_allowed_file_passes_and_is_reported(self) -> None:
+        crate = self.crate(("src/a.rs", "// reads %s/skills and %s/AGENTS.md\n" % (NOTES, NOTES)),
+                           ("docs/b.md", "the %s folder\n" % NOTES))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        self.assertIn("ALLOWED 3 by entry 1: the project reads an agent project folder", out)
+        self.assertIn("3 occurrences allowed by .leak-check-allow", out)
+
+    def test_the_same_phrase_outside_the_globs_is_a_hit(self) -> None:
+        crate = self.crate(("src/a.rs", "// %s/skills\n" % NOTES), ("other/b.rs", "// %s/skills\n" % NOTES))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertIn("other/b.rs:1: .agents path", out)
+        self.assertNotIn("src/a.rs:1", out)
+
+    def test_a_phrase_not_listed_is_a_hit_even_in_an_allowed_file(self) -> None:
+        crate = self.crate(("src/a.rs", "// %s/hooks.json\n" % NOTES))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertIn("src/a.rs:1: .agents path", out)
+
+    def test_a_private_store_path_in_an_allowed_file_still_fails(self) -> None:
+        names = "plans scratch references kb findings decisions tools bin overlays".split()
+        crate = self.crate(*[("src/f%d.rs" % i, "// %s/%s/x\n" % (NOTES, n)) for i, n in enumerate(names)],
+                           ("src/g.rs", "// %s/{kb,plans}\n" % NOTES), ("src/h.rs", "// %s/*.md\n" % NOTES))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        for i in range(len(names)):
+            self.assertIn("src/f%d.rs:1: .agents path" % i, out)
+        self.assertIn("src/g.rs:1", out)
+        self.assertIn("src/h.rs:1", out)
+
+    def test_one_allowed_and_one_private_occurrence_on_a_line_is_a_hit(self) -> None:
+        crate = self.crate(("src/a.rs", "// %s/skills, %s/plans\n" % (NOTES, NOTES)))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertIn("src/a.rs:1", out)
+
+    def test_a_phrase_naming_a_private_folder_is_a_usage_error(self) -> None:
+        crate = self.crate(("src/a.rs", "x\n"), allow=self.ALLOW.replace(NOTES + "/skills", NOTES + "/plans"))
+        self.assertIn("never allowed", self.usage(crate))
+
+    def test_an_entry_without_a_reason_is_a_usage_error(self) -> None:
+        crate = self.crate(("src/a.rs", "x\n"),
+                           allow='[[allow]]\nfiles = ["src/**"]\nphrases = ["%s"]\n' % NOTES)
+        self.assertIn("reason", self.usage(crate))
+        crate = self.crate(allow='[[allow]]\nfiles = ["src/**"]\nphrases = ["%s"]\nreason = "  "\n' % NOTES)
+        self.usage(crate)
+
+    def test_an_entry_without_files_or_phrases_or_with_an_odd_phrase_is_a_usage_error(self) -> None:
+        for body in ('phrases = ["%s"]\n' % NOTES, 'files = ["src/**"]\n',
+                     'files = ["src/**"]\nphrases = ["%s/skills/x"]\n' % NOTES,
+                     'files = ["src/**"]\nphrases = ["skills"]\n'):
+            crate = self.crate(("src/a.rs", "x\n"), allow='[[allow]]\n%sreason = "r"\n' % body)
+            self.usage(crate)
+
+    def test_a_phrase_that_matched_nothing_is_reported_stale(self) -> None:
+        crate = self.crate(("src/a.rs", "// %s/skills\n" % NOTES))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        self.assertIn("STALE", out)
+        self.assertIn("'%s/AGENTS.md' matched nothing" % NOTES, out)
+        self.assertNotIn("'%s/skills' matched nothing" % NOTES, out)
+
+    def test_without_the_file_nothing_changes(self) -> None:
+        crate = self.repo((".gitignore", NOTES + "\n"), ("src/a.rs", "// %s/skills\n" % NOTES))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertNotIn("ALLOWED", out)
+
+    def test_the_allow_file_itself_is_not_scanned(self) -> None:
+        crate = self.crate(("src/a.rs", "x\n"))
+        code, out = self.scan(crate)
+        self.assertNotIn(leak_check.ALLOW_NAME + ":1", out)
+
+
 class Gate(Base):
     def test_gate_fails_a_verdict_with_a_class_that_did_not_run(self) -> None:
         crate = self.repo(("src/lib.rs", "// nothing private here\n"))
