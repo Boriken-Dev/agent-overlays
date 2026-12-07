@@ -2318,6 +2318,7 @@ SCHEMA["flutter"] = Key(
         "engine_release": Key("str", "", "Where `sdk install` precaches from: the URL of the directory holding MANIFEST.txt and the assets of the engine's release, `{engine}` being the engine_item row's version (for example https://github.com/OWNER/flutter/releases/download/engine-{engine}). Empty: no precache; nothing falls back to Google's storage."),
         "precache": Key("strs", ["web"], "The platforms `sdk install` precaches (`flutter precache --P`) and holds the checkout to: web, windows, linux, macos."),
         "branch": Key("str", "main", "The branch the SDK's clone is checked out on (Flutter names its channel from it)."),
+        "tools_lock": Key("str", "", "A pubspec.lock for the SDK's `packages/flutter_tools` (Flutter commits none), relative to the repository: `sdk install` copies it there and builds the tool from exactly its packages, read from the deps branch. Empty: pub resolves offline from the machine's pub cache."),
     },
 )
 SCHEMA["flutter"].keys["fonts"] = Key(
@@ -4006,15 +4007,30 @@ class Installer:
         stamp, engine = cache / "engine-dart-sdk.stamp", cache / "engine.stamp"
         return self.flutter_dart(directory).is_file() and stamp.is_file() and engine.is_file() and stamp.read_text(encoding="utf-8").strip() == engine.read_text(encoding="utf-8").strip()
 
-    def flutter_tool_cache(self, directory: Path) -> Path:
-        """The pub cache the tool's packages are read from, kept for as long as the snapshot is: its package_config names it."""
-        tools_lock = directory / "packages" / "flutter_tools" / "pubspec.lock"
-        if not tools_lock.is_file():
-            raise Problem(f"{tools_lock} is missing: this is not a Flutter checkout")
+    def flutter_tool_cache(self, directory: Path) -> tuple[Path, bool]:
+        """(the pub cache the tool's packages are read from, whether a lock holds them to its versions).
+
+        Flutter commits no pubspec.lock for its tool. With `[flutter] tools_lock` the repository's lock is put in the
+        checkout and the cache is seeded from its packages (the deps branch first, the machine's pub cache second); without
+        one pub resolves offline from the machine's pub cache. The cache is kept for as long as the snapshot is: its
+        package_config names it.
+        """
+        tools = directory / "packages" / "flutter_tools"
+        if not (tools / "pubspec.yaml").is_file():
+            raise Problem(f"{tools / 'pubspec.yaml'} is missing: this is not a Flutter checkout")
+        lock = tools / "pubspec.lock"
+        given = self.ctx.cfg.flutter.tools_lock
+        if given:
+            source = self.ctx.root / given
+            if not source.is_file():
+                raise Problem(f"[flutter] tools_lock: {given} is not a file")
+            shutil.copyfile(source, lock)
+        if not lock.is_file():
+            return default_pub_cache(os.environ), False
         cache = self.prefix / "flutter-tools-pub-cache"
-        wanted = [p for p in parse_pubspec_lock(tools_lock.read_text(encoding="utf-8")) if p.source == "hosted"]
+        wanted = [p for p in parse_pubspec_lock(lock.read_text(encoding="utf-8")) if p.source == "hosted"]
         if any(p.url != PUB_HOSTED_URL for p in wanted):
-            raise Problem(f"{tools_lock} names a package from a host other than pub.dev")
+            raise Problem(f"{lock} names a package from a host other than pub.dev")
         deps, _ = self.deps_checkout()
         sources = ([deps / "pub"] if deps else []) + [default_pub_cache(os.environ)]
         absent = []
@@ -4033,10 +4049,10 @@ class Installer:
         if absent:
             where = "the deps branch" if deps else "no deps checkout (pass --deps DIR)"
             raise Problem(
-                f"the packages of Flutter's own tool ({tools_lock.relative_to(directory).as_posix()}) are not in {where} or the pub cache: "
+                f"the packages of Flutter's own tool ({given or 'packages/flutter_tools/pubspec.lock'}) are not in {where} or the pub cache: "
                 + ", ".join(absent[:6]) + (f" and {len(absent) - 6} more" if len(absent) > 6 else "")
             )
-        return cache
+        return cache, True
 
     def flutter_tool_build(self, directory: Path, env: dict[str, str]) -> None:
         """Flutter's tool snapshot and stamp, made the way `bin/internal/shared.{sh,bat}` makes them but with `pub get --offline`.
@@ -4056,10 +4072,10 @@ class Installer:
                     run_tool([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(internal / f"{name}.ps1")], env, directory)
                 else:
                     run_tool([str(internal / f"{name}.sh")], env, directory)
-        pub_cache = self.flutter_tool_cache(directory)
+        pub_cache, locked = self.flutter_tool_cache(directory)
         dart = str(self.flutter_dart(directory))
         pub_env = {**env, "PUB_CACHE": str(pub_cache), "PUB_SUMMARY_ONLY": "1", "PUB_ENVIRONMENT": (env.get("PUB_ENVIRONMENT", "") + ":flutter_install").lstrip(":")}
-        run_tool([dart, "pub", "get", "--offline", "--enforce-lockfile", "--suppress-analytics"], pub_env, tools)
+        run_tool([dart, "pub", "get", "--offline", *(["--enforce-lockfile"] if locked else []), "--suppress-analytics"], pub_env, tools)
         lock = tools / "pubspec.lock"
         os.utime(lock)  # the launcher rebuilds when pubspec.yaml is newer than the lock
         for stale in (directory / "version", cache / "flutter.version.json"):

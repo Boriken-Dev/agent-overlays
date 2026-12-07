@@ -160,11 +160,14 @@ A section the configuration leaves out is off.
   `packages/flutter_tools` whenever `bin/cache/flutter_tools.snapshot` is missing or `flutter_tools.stamp` (the revision and
   `FLUTTER_TOOL_ARGS`) is stale, and no flag or variable makes that offline. So before any `flutter` command build.py runs the
   checkout's `update_engine_version` and `update_dart_sdk` scripts against the served tree (when the Dart SDK is not in
-  place), then `dart pub get --offline --enforce-lockfile` there with a pub cache `PREFIX/flutter-tools-pub-cache` filled from
-  the packages of `packages/flutter_tools/pubspec.lock`, read from the deps checkout's `pub/hosted/` first and the machine's
-  pub cache second (the install stops naming each one neither holds), then writes the snapshot (`--snapshot-kind=app-jit`) and
-  the stamp the launcher would (quoted on Windows, as `shared.bat` writes it). The first `flutter` command then dials
-  nothing. `flutter precache-check` fails, naming the cause, when the snapshot or stamp is missing, the stamp's revision is not
+  place), then `dart pub get --offline` there and writes the snapshot (`--snapshot-kind=app-jit`) and
+  the stamp the launcher would (quoted on Windows, as `shared.bat` writes it). Flutter commits no lock for its tool, so
+  `[flutter] tools_lock` names one the repository carries (a `pubspec.lock` made by `flutter_tools`' own `pub get`, relative
+  to the repository): it is copied into the checkout, pub runs with `--enforce-lockfile` over a cache
+  `PREFIX/flutter-tools-pub-cache` filled from its packages, read from the deps checkout's `pub/hosted/` first and the
+  machine's pub cache second (the install stops naming each one neither holds). With no `tools_lock` pub resolves from the
+  machine's own pub cache, offline, to whatever versions it holds there. The first
+  `flutter` command then dials nothing. `flutter precache-check` fails, naming the cause, when the snapshot or stamp is missing, the stamp's revision is not
   the checkout's HEAD, or `pubspec.yaml` is newer than `pubspec.lock`.
 
 ## The SDK lock (`sdk`)

@@ -773,7 +773,7 @@ sdks:
 
 
 def flutter_setup(
-    build, tmp_path, machine, monkeypatch, *, release: str = RELEASE, asks: tuple[str, ...] = ("/flutter_infra_release/flutter/web/a.zip",), precache: str = '["web"]'
+    build, tmp_path, machine, monkeypatch, *, release: str = RELEASE, asks: tuple[str, ...] = ("/flutter_infra_release/flutter/web/a.zip",), precache: str = '["web"]', tools_lock: bool = True
 ):
     """A fake Flutter origin, a locked row for it and an engine release; `flutter precache` is a fake that asks `asks`."""
     import hashlib
@@ -785,7 +785,6 @@ def flutter_setup(
     (origin / "bin" / "flutter").write_text("#!/bin/sh\n", encoding="utf-8")
     (origin / "packages" / "flutter_tools").mkdir(parents=True)
     (origin / "packages" / "flutter_tools" / "pubspec.yaml").write_text("name: flutter_tools\n", encoding="utf-8")
-    (origin / "packages" / "flutter_tools" / "pubspec.lock").write_text(TOOLS_LOCK, encoding="utf-8")
     commit = commit_all(origin, "flutter")
     git(origin, "tag", "3.50.0")
     rows = good_rows() + [
@@ -795,8 +794,11 @@ def flutter_setup(
     cfg = (
         f'[sdk]\ninstall = ["core", "app"]\ngroups = ["core", "app"]\ngit_urls = {{ flutter = "{origin.as_uri()}" }}\n'
         f'[flutter]\nsdk_item = "app flutter"\nengine_release = "{release}"\nprecache = {precache}\n'
+        + ('tools_lock = "tools/flutter_tools.lock"\n' if tools_lock else "")
     )
     root = sdk_repo(build, tmp_path, rows, cfg)
+    if tools_lock:
+        (root / "tools" / "flutter_tools.lock").write_text(TOOLS_LOCK, encoding="utf-8")
     manifest = ["# path\tsha256\tsize\tasset"] + [
         f"{p}\t{hashlib.sha256(b).hexdigest()}\t{len(b)}\t{p.rsplit('/', 1)[1]}" for p, b in sorted(ENGINE_FILES.items())
     ]
@@ -830,6 +832,7 @@ def flutter_setup(
             elif command[1:3] == ["pub", "get"]:
                 (Path(cwd) / ".dart_tool").mkdir(exist_ok=True)
                 (Path(cwd) / ".dart_tool" / "package_config.json").write_text("{}", encoding="utf-8")
+                (Path(cwd) / "pubspec.lock").touch()
             else:
                 snapshot = next(c for c in command if c.startswith("--snapshot="))
                 Path(snapshot.split("=", 1)[1]).write_bytes(b"snapshot")
@@ -885,6 +888,7 @@ def test_the_tool_is_built_offline_before_any_flutter_command_with_the_launchers
     assert names == ["update_engine_version.sh", "update_dart_sdk.sh", "dart", "dart"], "the Dart SDK first, then pub get, then the snapshot"
     pub, snapshot = machine.tool_runs[2], machine.tool_runs[3]
     assert pub[0][1:] == ["pub", "get", "--offline", "--enforce-lockfile", "--suppress-analytics"]
+    assert (clone / "packages" / "flutter_tools" / "pubspec.lock").read_text(encoding="utf-8") == TOOLS_LOCK, "the repository's lock is put in the checkout"
     assert Path(pub[2]) == clone / "packages" / "flutter_tools" and pub[1]["PUB_CACHE"] == str(prefix / "flutter-tools-pub-cache")
     assert (prefix / "flutter-tools-pub-cache" / "hosted" / "pub.dev" / "args-2.0.0" / "pubspec.yaml").is_file(), "the package comes from the pub cache"
     assert snapshot[0][1:] == [
@@ -923,7 +927,7 @@ def test_the_tool_stops_naming_each_package_neither_the_deps_branch_nor_the_pub_
     monkeypatch.setenv("PUB_CACHE", str(tmp_path / "empty-cache"))
     assert install(build, root, tmp_path / "sdk") == 1
     err = capsys.readouterr().err
-    assert "the packages of Flutter's own tool (packages/flutter_tools/pubspec.lock) are not in no deps checkout" in err and "args-2.0.0" in err
+    assert "the packages of Flutter's own tool (tools/flutter_tools.lock) are not in no deps checkout" in err and "args-2.0.0" in err
     assert runs == [] and not any(Path(c[0]).name == "dart" for c, _, _ in machine.tool_runs), "nothing reached pub"
 
 
@@ -941,6 +945,23 @@ def test_the_deps_branch_is_the_first_place_the_tools_packages_are_read(build, t
     seeded = tmp_path / "sdk" / "flutter-tools-pub-cache"
     assert (seeded / "hosted" / "pub.dev" / "args-2.0.0" / "pubspec.yaml").is_file()
     assert (seeded / "hosted-hashes" / "pub.dev" / "args-2.0.0.sha256").read_text(encoding="utf-8") == "aa\n"
+
+
+def test_without_a_tools_lock_pub_resolves_offline_from_the_machines_pub_cache(build, tmp_path, machine, monkeypatch):
+    root, commit, _, _, _ = flutter_setup(build, tmp_path, machine, monkeypatch, tools_lock=False)
+    assert install(build, root, tmp_path / "sdk") == 0
+    pub = next(r for r in machine.tool_runs if r[0][1:3] == ["pub", "get"])
+    assert pub[0][1:] == ["pub", "get", "--offline", "--suppress-analytics"], "there is no lock to enforce"
+    assert pub[1]["PUB_CACHE"] == str(tmp_path / "user-pub-cache")
+    assert not (tmp_path / "sdk" / "flutter-tools-pub-cache").exists()
+
+
+def test_a_tools_lock_that_is_not_a_file_stops_before_any_command(build, tmp_path, machine, monkeypatch, capsys):
+    root, _, _, runs, _ = flutter_setup(build, tmp_path, machine, monkeypatch)
+    (root / "tools" / "flutter_tools.lock").unlink()
+    assert install(build, root, tmp_path / "sdk") == 1
+    assert "[flutter] tools_lock: tools/flutter_tools.lock is not a file" in capsys.readouterr().err
+    assert runs == [] and not any(Path(c[0]).name == "dart" for c, _, _ in machine.tool_runs)
 
 
 def test_a_request_the_release_does_not_hold_fails_the_install(build, tmp_path, machine, monkeypatch, capsys):
