@@ -2425,6 +2425,30 @@ def pubspec_lock_of(ctx: Ctx) -> Path | None:
     return ctx.root / ctx.cfg.deps.pub.lock if ctx.cfg.deps.pub.lock else None
 
 
+def pub_packages(ctx: Ctx) -> list[Package]:
+    """The packages the deps branch carries: those of `[deps.pub] lock` and of `[flutter] tools_lock`, once each.
+
+    The tools lock is Flutter's own tool: the offline SDK install reads its packages from the branch.
+    """
+    packages: list[Package] = []
+    seen: set[tuple[str, str, str]] = set()
+    paths = [pubspec_lock_of(ctx)]
+    given = ctx.cfg.flutter.tools_lock
+    if given:
+        tools = ctx.root / given
+        if not tools.is_file():
+            raise Problem(f"[flutter] tools_lock: {given} is not a file")
+        paths.append(tools)
+    for path in paths:
+        if path is None:
+            continue
+        for p in parse_pubspec_lock(path.read_text(encoding="utf-8")):
+            if (p.source, p.key, p.path) not in seen:
+                seen.add((p.source, p.key, p.path))
+                packages.append(p)
+    return packages
+
+
 def cdn_files(ctx: Ctx) -> list[dict]:
     """The entries of the CDN index, with each path checked: absolute, no `..`."""
     cfg = ctx.cfg.deps.cdn
@@ -2480,9 +2504,9 @@ def pub_folder(path: str) -> str:
 def sync_pub(ctx: Ctx, deps_dir: Path, args: Any) -> tuple[list[str], dict]:
     cfg = ctx.cfg.deps.pub
     lock_path = pubspec_lock_of(ctx)
-    if lock_path is None:
+    if lock_path is None and not ctx.cfg.flutter.tools_lock:
         return [], {}
-    packages = [p for p in parse_pubspec_lock(lock_path.read_text(encoding="utf-8")) if p.source in ("hosted", "git")]
+    packages = [p for p in pub_packages(ctx) if p.source in ("hosted", "git")]
     chosen = getattr(args, "pub_cache", None)
     cache = Path(chosen) if chosen else Path(cfg.cache) if cfg.cache else default_pub_cache(os.environ)
     allow = Allow(ctx.cfg.deps.allow)
@@ -2612,12 +2636,13 @@ def pub_check(ctx: Ctx, view: Any, lock: Lock) -> tuple[list[str], list[str]]:
     """
     cfg = ctx.cfg.deps.pub
     lock_path = pubspec_lock_of(ctx)
-    if lock_path is None:
+    if lock_path is None and not ctx.cfg.flutter.tools_lock:
         return [], []
     found: list[str] = []
-    packages = parse_pubspec_lock(lock_path.read_text(encoding="utf-8"))
+    packages = pub_packages(ctx)
+    lock_name = lock_path.name if lock_path else Path(ctx.cfg.flutter.tools_lock).name
     if not packages:
-        found.append(f"{lock_path.name} names no package")
+        found.append(f"{lock_name} names no package")
     manifest = json.loads(view.read(MANIFEST) or b"{}") if cfg.git == "record" else {}
     recorded = {(g.get("package"), g.get("ref")) for g in manifest.get("pub", {}).get("gitDependencies", [])}
     for package in packages:
@@ -2634,9 +2659,9 @@ def pub_check(ctx: Ctx, view: Any, lock: Lock) -> tuple[list[str], list[str]]:
         else:
             continue
         if not have:
-            found.append(f"{lock_path.name} names {package.name} {package.version}, but there is no {where}; refresh the deps branch")
+            found.append(f"{lock_name} names {package.name} {package.version}, but there is no {where}; refresh the deps branch")
     hosted_names = {p.name for p in packages if p.source == "hosted"}
-    found += [f"required package {name} is not in {lock_path.name}" for name in cfg.require if name not in hosted_names]
+    found += [f"required package {name} is not in {lock_name}" for name in cfg.require if name not in hosted_names]
     return found, []
 
 

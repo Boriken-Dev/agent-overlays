@@ -104,7 +104,9 @@ A section the configuration leaves out is off.
   hosted packages and their hashes (`pub/hosted/HOST/NAME-VERSION`, `pub/hosted-hashes/`) and, with `git = "checkout"`, each git
   package's own folder of its checkout, the lock's `path` (`pub/git/REPO-REVISION/PATH/`, no `.git`, nothing else of the
   repository; a package at the root takes the whole checkout); with `git = "record"` git packages are only listed in
-  `manifest.json`. Only packages the lock names are copied. The `drop` directories (default `test`, `tests`, `example`,
+  `manifest.json`. Only packages the lock names are copied, and with `[flutter] tools_lock` set the packages of that lock too
+  (the union of the two, so a refresh keeps what Flutter's own tool needs and `deps check` requires them; a repository with no
+  `tools_lock` is unchanged). The `drop` directories (default `test`, `tests`, `example`,
   `examples`, `benchmark`, `benchmarks`, `doc`, `docs`, `.github`) and every file the scanner would refuse are left out and
   listed in the manifest. `require` names packages that must be present whatever pub resolves. `deps check` fails on any
   hosted or git package the lock names that the branch lacks.

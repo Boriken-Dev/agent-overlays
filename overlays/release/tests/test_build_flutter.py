@@ -1018,3 +1018,87 @@ def test_check_finds_a_git_package_at_the_repository_root_and_one_in_a_subfolder
     (deps / "pub" / "git" / GIT_KEY / "pubspec.yaml").unlink()
     assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps), "--quick"]) == 1
     assert f"there is no pub/git/{GIT_KEY}/pubspec.yaml" in capsys.readouterr().err
+
+
+# --- the lock of Flutter's own tool ---------------------------------------------------------------------
+
+TOOLS_LOCK = """packages:
+  tool_only:
+    dependency: transitive
+    description:
+      name: tool_only
+      sha256: "dddd"
+      url: "https://pub.dev"
+    source: hosted
+    version: "1.0.0"
+  async:
+    dependency: transitive
+    description:
+      name: async
+      sha256: "aaaa"
+      url: "https://pub.dev"
+    source: hosted
+    version: "2.11.0"
+sdks:
+  dart: ">=3.0.0 <4.0.0"
+"""
+TOOLS_CFG = CFG + '\n[flutter]\ntools_lock = "tools/flutter_tools.lock"\n'
+
+
+@pytest.fixture
+def with_tools_lock(build, app):
+    root, cache, deps = app
+    (cache / "hosted" / "pub.dev" / "tool_only-1.0.0").mkdir()
+    (cache / "hosted" / "pub.dev" / "tool_only-1.0.0" / "pubspec.yaml").write_text("name: tool_only\n", encoding="utf-8")
+    (cache / "hosted-hashes" / "pub.dev" / "tool_only-1.0.0.sha256").write_text("dddd", encoding="utf-8")
+    (cache / "hosted" / "pub.dev" / ".cache" / "tool_only-versions.json").write_text("{}", encoding="utf-8")
+    (root / "tools").mkdir(exist_ok=True)
+    (root / "tools" / "flutter_tools.lock").write_text(TOOLS_LOCK, encoding="utf-8")
+    ctx_for(build, root, TOOLS_CFG)
+    return root, cache, deps
+
+
+def test_a_package_only_the_tools_lock_names_is_copied_and_survives_a_refresh(build, with_tools_lock):
+    root, cache, deps = with_tools_lock
+    assert sync(build, root, cache, deps) == 0
+    pub = tree_of(deps / "pub")
+    assert "hosted/pub.dev/tool_only-1.0.0/pubspec.yaml" in pub
+    assert "hosted-hashes/pub.dev/tool_only-1.0.0.sha256" in pub
+    assert "hosted/pub.dev/.cache/tool_only-versions.json" in pub
+    assert json.loads((deps / "manifest.json").read_text())["pub"]["packages"] == ["async-2.11.0", "tool_only-1.0.0", "tray_manager-0.5.0"]
+    before = tree_of(deps)
+    assert sync(build, root, cache, deps) == 0
+    assert tree_of(deps) == before, "a second refresh keeps what the tools lock names"
+
+
+def test_check_fails_without_a_package_of_the_tools_lock(build, with_tools_lock, capsys):
+    root, cache, deps = with_tools_lock
+    assert sync(build, root, cache, deps) == 0
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 0
+    shutil.rmtree(deps / "pub" / "hosted" / "pub.dev" / "tool_only-1.0.0")
+    capsys.readouterr()
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 1
+    assert "names tool_only 1.0.0, but there is no pub/hosted/pub.dev/tool_only-1.0.0" in capsys.readouterr().err
+
+
+def test_a_package_leaving_the_tools_lock_is_removed(build, with_tools_lock):
+    root, cache, deps = with_tools_lock
+    sync(build, root, cache, deps)
+    (root / "tools" / "flutter_tools.lock").write_text("packages:\n", encoding="utf-8")
+    assert sync(build, root, cache, deps) == 0
+    assert not any("tool_only" in p for p in tree_of(deps / "pub"))
+
+
+def test_without_a_tools_lock_nothing_changes(build, app):
+    root, cache, deps = app
+    (cache / "hosted" / "pub.dev" / "tool_only-1.0.0").mkdir()
+    assert sync(build, root, cache, deps) == 0
+    assert not any("tool_only" in p for p in tree_of(deps / "pub"))
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 0
+
+
+def test_a_tools_lock_that_is_not_a_file_stops_the_refresh(build, app, capsys):
+    root, cache, deps = app
+    ctx_for(build, root, TOOLS_CFG)
+    assert sync(build, root, cache, deps) == 1
+    assert "[flutter] tools_lock: tools/flutter_tools.lock is not a file" in capsys.readouterr().err
