@@ -521,7 +521,26 @@ def flutter_root(build, tmp_path):
         '{\n  "frameworkVersion": "3.50.0-1.0.pre-230",\n  "dartSdkVersion": "3.15.0 (build 3.15.0-72.0.dev)"\n}\n', encoding="utf-8"
     )
     (sdk / "bin" / "cache" / "engine.stamp").write_text("b" * 40 + "\n", encoding="utf-8")
+    tools = sdk / "packages" / "flutter_tools"
+    tools.mkdir(parents=True)
+    (tools / "pubspec.yaml").write_text("name: flutter_tools\n", encoding="utf-8")
+    (tools / "pubspec.lock").write_text("packages:\n", encoding="utf-8")
+    init_repo(sdk)
+    commit_all(sdk, "flutter")
+    built_tool(sdk)
     return root, sdk
+
+
+def built_tool(sdk: Path, windows: bool = False) -> None:
+    """The snapshot and stamp Flutter's launcher leaves for the checkout's current commit."""
+    from conftest import git
+
+    cache = sdk / "bin" / "cache"
+    key = git(sdk, "rev-parse", "HEAD") + ":"
+    (cache / "flutter_tools.snapshot").write_bytes(b"snapshot")
+    (cache / "flutter_tools.stamp").write_text(f'"{key}"\r\n' if windows else key + "\n", encoding="utf-8", newline="")
+    lock = sdk / "packages" / "flutter_tools" / "pubspec.lock"
+    os.utime(lock, (lock.stat().st_atime, lock.stat().st_mtime + 5))
 
 
 def test_precache_check_passes_when_flutter_reports_what_the_lock_names(build, flutter_root, capsys):
@@ -678,11 +697,11 @@ def test_the_commit_must_be_one_the_lock_accepts_when_commit_items_names_rows(bu
     from conftest import git
 
     root, sdk = flutter_root
-    init_repo(sdk)
     (sdk / "f.txt").write_text("1", encoding="utf-8")
     first = commit_all(sdk, "one")
     (sdk / "f.txt").write_text("2", encoding="utf-8")
     second = commit_all(sdk, "two")
+    built_tool(sdk)
     lock = LOCK.replace("a" * 40, second) + f"app flutter-upstream {first} any - -\n"
     (root / "tools" / "sdk.lock").write_text(lock, encoding="utf-8")
     argv = ["--root", str(root), "flutter", "precache-check", "--flutter-root", str(sdk)]
@@ -690,9 +709,11 @@ def test_the_commit_must_be_one_the_lock_accepts_when_commit_items_names_rows(bu
     ctx_for(build, root, '[flutter]\ncommit_items = ["app flutter", "app flutter-upstream"]\n')
     assert build.main(argv) == 0
     git(sdk, "checkout", "-q", first)
+    built_tool(sdk)
     assert build.main(argv) == 0, "the upstream commit is accepted too"
     (sdk / "f.txt").write_text("3", encoding="utf-8")
     third = commit_all(sdk, "three")
+    built_tool(sdk)
     capsys.readouterr()
     assert build.main(argv) == 1
     err = capsys.readouterr().err
@@ -715,6 +736,65 @@ def test_a_platform_the_checkout_lacks_is_named_one_line_each(build, flutter_roo
     with pytest.raises(SystemExit):
         build.main([*argv[:-1], "plan9"])
     assert "unknown platform plan9" in capsys.readouterr().err
+
+
+# --- the tool's snapshot and stamp -------------------------------------------------------------------------------------
+
+
+def tool_check(build, root, sdk) -> int:
+    return build.main(["--root", str(root), "flutter", "precache-check", "--flutter-root", str(sdk)])
+
+
+def test_precache_check_fails_naming_a_missing_snapshot_or_stamp(build, flutter_root, capsys):
+    root, sdk = flutter_root
+    cache = sdk / "bin" / "cache"
+    (cache / "flutter_tools.snapshot").unlink()
+    assert tool_check(build, root, sdk) == 1
+    err = capsys.readouterr().err
+    assert "flutter's tool is not built: bin/cache/flutter_tools.snapshot is missing" in err and "pub upgrade" in err
+    built_tool(sdk)
+    (cache / "flutter_tools.stamp").unlink()
+    assert tool_check(build, root, sdk) == 1
+    assert "flutter_tools.stamp is missing or empty" in capsys.readouterr().err
+    (cache / "flutter_tools.stamp").write_text("", encoding="utf-8")
+    assert tool_check(build, root, sdk) == 1
+    assert "flutter_tools.stamp is missing or empty" in capsys.readouterr().err
+
+
+def test_precache_check_fails_on_a_stamp_of_another_revision_or_arguments(build, flutter_root, capsys):
+    root, sdk = flutter_root
+    cache = sdk / "bin" / "cache"
+    (cache / "flutter_tools.stamp").write_text("0" * 40 + ":\n", encoding="utf-8")
+    assert tool_check(build, root, sdk) == 1
+    assert f"flutter_tools.stamp says {'0' * 40}:, the checkout is at" in capsys.readouterr().err
+    built_tool(sdk)
+    assert tool_check(build, root, sdk) == 0
+    os.environ["FLUTTER_TOOL_ARGS"] = "--enable-asserts"
+    try:
+        assert tool_check(build, root, sdk) == 1
+        assert ":--enable-asserts" in capsys.readouterr().err
+    finally:
+        del os.environ["FLUTTER_TOOL_ARGS"]
+
+
+def test_precache_check_accepts_either_launchers_stamp_and_a_pubspec_newer_than_its_lock_fails(build, flutter_root, capsys):
+    root, sdk = flutter_root
+    built_tool(sdk, windows=True)
+    assert tool_check(build, root, sdk) == 0, "the batch launcher quotes the key"
+    yaml = sdk / "packages" / "flutter_tools" / "pubspec.yaml"
+    lock = yaml.with_name("pubspec.lock")
+    os.utime(yaml, (lock.stat().st_atime, lock.stat().st_mtime + 60))
+    assert tool_check(build, root, sdk) == 1
+    assert "pubspec.yaml is newer than its pubspec.lock" in capsys.readouterr().err
+
+
+def test_the_stamp_is_the_launchers_text_for_each_platform(build, flutter_root):
+    from conftest import git
+
+    _, sdk = flutter_root
+    head = git(sdk, "rev-parse", "HEAD")
+    assert build.flutter_tool_stamp(sdk, False) == f"{head}:"
+    assert build.flutter_tool_stamp(sdk, True, "--x") == f'"{head}:--x"'
 
 
 # --- the engine release -----------------------------------------------------------------------------------------------

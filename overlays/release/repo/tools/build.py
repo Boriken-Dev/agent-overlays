@@ -3152,6 +3152,39 @@ def precache_missing(root: Path, platforms: list[str], arch: str, engine: str | 
     return missing
 
 
+def flutter_tool_stamp(root: Path, windows: bool, tool_args: str = "") -> str:
+    """What `bin/internal/shared.{sh,bat}` writes to `bin/cache/flutter_tools.stamp`: the revision and FLUTTER_TOOL_ARGS.
+
+    The batch launcher keeps the quotes of its `SET compilekey="..."`; the shell one writes the bare text.
+    """
+    key = f"{run_git('rev-parse', 'HEAD', cwd=root)}:{tool_args}"
+    return f'"{key}"' if windows else key
+
+
+def flutter_tool_stale(root: Path, tool_args: str = "") -> str | None:
+    """Why Flutter's launcher would build its tool again (and run `pub upgrade`, which dials pub.dev), or None when it would not.
+
+    The stamp is accepted in either launcher's form: the revision matters, not which launcher wrote it.
+    """
+    cache = root / "bin" / "cache"
+    tools = root / "packages" / "flutter_tools"
+    if not (cache / "flutter_tools.snapshot").is_file():
+        return "bin/cache/flutter_tools.snapshot is missing"
+    stamp = cache / "flutter_tools.stamp"
+    got = stamp.read_text(encoding="utf-8").strip() if stamp.is_file() else ""
+    if not got:
+        return "bin/cache/flutter_tools.stamp is missing or empty"
+    if not git_ok("rev-parse", "HEAD", cwd=root):
+        return f"{root} is not a git checkout, so the tool's revision is unknown"
+    bare = flutter_tool_stamp(root, False, tool_args)
+    if got not in (bare, f'"{bare}"'):
+        return f"bin/cache/flutter_tools.stamp says {got}, the checkout is at {bare}"
+    yaml, lock = tools / "pubspec.yaml", tools / "pubspec.lock"
+    if yaml.is_file() and lock.is_file() and yaml.stat().st_mtime > lock.stat().st_mtime:
+        return "packages/flutter_tools/pubspec.yaml is newer than its pubspec.lock"
+    return None
+
+
 def flutter_precache_check(ctx: Ctx, args: argparse.Namespace) -> int:
     """What Flutter reports about itself, against what the lock expects of that commit."""
     cfg = ctx.cfg.flutter
@@ -3187,6 +3220,9 @@ def flutter_precache_check(ctx: Ctx, args: argparse.Namespace) -> int:
         accepted = [want(row) for row in cfg.commit_items]
         if head not in accepted:
             found.append(f"flutter is at {head or 'no commit'}, the lock accepts " + " or ".join(f"{a} ({row})" for a, row in zip(accepted, cfg.commit_items)))
+    why = flutter_tool_stale(root, os.environ.get("FLUTTER_TOOL_ARGS", ""))
+    if why:
+        found.append(f"flutter's tool is not built: {why}; its first command would run `pub upgrade` and need the network (`build.py sdk install` builds it ahead)")
     platforms = [p for p in (args.platform or "").split(",") if p]
     for name, where in precache_missing(root, platforms, host_platform().split("-", 1)[1]).items():
         if name != "engine.stamp":
@@ -3962,8 +3998,88 @@ class Installer:
             self.paths.append(str(directory / "bin" if (directory / "bin").is_dir() else directory))
 
     # git items
+    def flutter_dart(self, directory: Path) -> Path:
+        return directory / "bin" / "cache" / "dart-sdk" / "bin" / f"dart{self.exe}"
+
+    def flutter_dart_ready(self, directory: Path) -> bool:
+        cache = directory / "bin" / "cache"
+        stamp, engine = cache / "engine-dart-sdk.stamp", cache / "engine.stamp"
+        return self.flutter_dart(directory).is_file() and stamp.is_file() and engine.is_file() and stamp.read_text(encoding="utf-8").strip() == engine.read_text(encoding="utf-8").strip()
+
+    def flutter_tool_cache(self, directory: Path) -> Path:
+        """The pub cache the tool's packages are read from, kept for as long as the snapshot is: its package_config names it."""
+        tools_lock = directory / "packages" / "flutter_tools" / "pubspec.lock"
+        if not tools_lock.is_file():
+            raise Problem(f"{tools_lock} is missing: this is not a Flutter checkout")
+        cache = self.prefix / "flutter-tools-pub-cache"
+        wanted = [p for p in parse_pubspec_lock(tools_lock.read_text(encoding="utf-8")) if p.source == "hosted"]
+        if any(p.url != PUB_HOSTED_URL for p in wanted):
+            raise Problem(f"{tools_lock} names a package from a host other than pub.dev")
+        deps, _ = self.deps_checkout()
+        sources = ([deps / "pub"] if deps else []) + [default_pub_cache(os.environ)]
+        absent = []
+        for p in wanted:
+            target = cache / "hosted" / p.host / p.key
+            if not target.is_dir():
+                found = next((s for s in sources if (s / "hosted" / p.host / p.key).is_dir()), None)
+                if found is None:
+                    absent.append(p.key)
+                    continue
+                shutil.copytree(found / "hosted" / p.host / p.key, target)
+                for rel in (Path("hosted-hashes") / p.host / f"{p.key}.sha256", Path("hosted") / p.host / ".cache" / f"{p.name}-versions.json"):
+                    if (found / rel).is_file():
+                        (cache / rel).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(found / rel, cache / rel)
+        if absent:
+            where = "the deps branch" if deps else "no deps checkout (pass --deps DIR)"
+            raise Problem(
+                f"the packages of Flutter's own tool ({tools_lock.relative_to(directory).as_posix()}) are not in {where} or the pub cache: "
+                + ", ".join(absent[:6]) + (f" and {len(absent) - 6} more" if len(absent) > 6 else "")
+            )
+        return cache
+
+    def flutter_tool_build(self, directory: Path, env: dict[str, str]) -> None:
+        """Flutter's tool snapshot and stamp, made the way `bin/internal/shared.{sh,bat}` makes them but with `pub get --offline`.
+
+        The launcher runs `pub upgrade` whenever either is missing or stale, and nothing makes that step offline; this builds
+        both from the lock, so the first `flutter` command finds them current and reaches no network.
+        """
+        cache = directory / "bin" / "cache"
+        tools = directory / "packages" / "flutter_tools"
+        internal = directory / "bin" / "internal"
+        if not self.flutter_dart_ready(directory):
+            for name in ("update_engine_version", "update_dart_sdk"):
+                if self.windows:
+                    shell = shutil.which("pwsh") or shutil.which("powershell")
+                    if shell is None:
+                        raise Problem("PowerShell is needed to fetch Flutter's Dart SDK and was not found")
+                    run_tool([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(internal / f"{name}.ps1")], env, directory)
+                else:
+                    run_tool([str(internal / f"{name}.sh")], env, directory)
+        pub_cache = self.flutter_tool_cache(directory)
+        dart = str(self.flutter_dart(directory))
+        pub_env = {**env, "PUB_CACHE": str(pub_cache), "PUB_SUMMARY_ONLY": "1", "PUB_ENVIRONMENT": (env.get("PUB_ENVIRONMENT", "") + ":flutter_install").lstrip(":")}
+        run_tool([dart, "pub", "get", "--offline", "--enforce-lockfile", "--suppress-analytics"], pub_env, tools)
+        lock = tools / "pubspec.lock"
+        os.utime(lock)  # the launcher rebuilds when pubspec.yaml is newer than the lock
+        for stale in (directory / "version", cache / "flutter.version.json"):
+            stale.unlink(missing_ok=True)
+        (cache / ".dartignore").touch()
+        snapshot, stamp = cache / "flutter_tools.snapshot", cache / "flutter_tools.stamp"
+        tool_args = env.get("FLUTTER_TOOL_ARGS", "")
+        command = [dart, "--verbosity=error", *tool_args.split(), f"--snapshot={snapshot}", "--snapshot-kind=app-jit", f"--packages={tools / '.dart_tool' / 'package_config.json'}"]
+        if not tool_args:
+            command.append("--no-enable-mirrors")
+        command.append(str(tools / "bin" / "flutter_tools.dart"))
+        snapshot.unlink(missing_ok=True)
+        run_tool(command, env, directory)
+        stamp.write_bytes((flutter_tool_stamp(directory, self.windows, tool_args) + ("\r\n" if self.windows else "\n")).encode("utf-8"))
+
     def flutter_precache(self, directory: Path, url: str) -> None:
-        """The Flutter SDK precached for `[flutter] precache` from the engine's release, never from Google's storage."""
+        """The Flutter SDK precached for `[flutter] precache` from the engine's release, never from Google's storage.
+
+        Its tool is built here too, offline, so no later `flutter` command runs `pub upgrade`.
+        """
         cfg = self.ctx.cfg.flutter
         arch = self.plat.split("-", 1)[1]
         engine = next((i.version for i in self.items if f"{i.group} {i.name}" == cfg.engine_item), None)
@@ -3971,19 +4087,28 @@ class Installer:
             self.report("flutter precache", "not configured ([flutter] engine_release)")
             return
         missing = precache_missing(directory, self.precache, arch, engine)
-        if self.check or not missing:
+        tool_args = os.environ.get("FLUTTER_TOOL_ARGS", "")
+        stale = flutter_tool_stale(directory, tool_args)
+        if self.check or (not missing and not stale):
             for name in self.precache:
                 if name in missing or "engine.stamp" in missing:
                     self.need(f"flutter precache {name}", f"missing, {missing.get(name) or missing['engine.stamp']}")
                 else:
                     self.report(f"flutter precache {name}", "ok")
+            if stale:
+                self.need("flutter tool", f"not built, {stale}")
+            else:
+                self.report("flutter tool", "ok")
             return
         if engine is None:
             raise Problem(f"[flutter] engine_item names no `{cfg.engine_item}` row to fill {{engine}} in engine_release with")
         base = cfg.engine_release.replace("{engine}", engine)
         tree = self.prefix / "flutter-artifacts"
-        self.report("flutter precache", f"fetching {base}")
-        self.report("flutter precache", f"{fetch_engine_tree(base, tree)} files fetched")
+        # Fetching the release is needed only for the commands that read its storage: a checkout whose Dart SDK is
+        # in place and whose engine files are all there needs none to build the tool.
+        if missing or not self.flutter_dart_ready(directory):
+            self.report("flutter precache", f"fetching {base}")
+            self.report("flutter precache", f"{fetch_engine_tree(base, tree)} files fetched")
         flutter = str(directory / "bin" / ("flutter.bat" if self.windows else "flutter"))
         with serve_tree(tree) as (port, misses):
             env = {
@@ -3996,14 +4121,22 @@ class Installer:
                 "FLUTTER_SUPPRESS_ANALYTICS": "true",
                 "DART_SUPPRESS_ANALYTICS": "true",
             }
-            run_tool([flutter, "config", "--no-analytics", "--no-cli-animations"], env, directory)
-            run_tool([flutter, "precache", *(f"--{p}" for p in self.precache)], env, directory)
-            run_tool([flutter, "--version"], env, directory)
+            if stale:
+                self.report("flutter tool", f"building ({stale})")
+                self.flutter_tool_build(directory, env)
+                self.report("flutter tool", "built")
+            if missing:
+                run_tool([flutter, "config", "--no-analytics", "--no-cli-animations"], env, directory)
+                run_tool([flutter, "precache", *(f"--{p}" for p in self.precache)], env, directory)
+                run_tool([flutter, "--version"], env, directory)
         if misses:
             raise Problem("flutter asked the engine release for files it does not hold:\n" + "\n".join(f"  {m}" for m in sorted(set(misses))))
         still = precache_missing(directory, self.precache, arch, engine)
         if still:
             raise Problem("flutter precache left " + ", ".join(f"{k} ({v})" for k, v in still.items()))
+        after = flutter_tool_stale(directory, tool_args)
+        if after:
+            raise Problem(f"flutter's tool is still not built: {after}")
         self.report("flutter precache", "installed")
 
     def git_items(self) -> None:

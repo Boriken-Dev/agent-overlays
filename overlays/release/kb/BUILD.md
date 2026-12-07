@@ -154,7 +154,18 @@ A section the configuration leaves out is off.
   `FLUTTER_GIT_URL` the row's URL, `FLUTTER_ROOT`, `CI=true`, `TAR_OPTIONS=--no-same-owner` and both analytics variables. A
   request the release does not hold fails the install and is listed. With `engine_release` empty nothing is precached
   (`flutter precache  not configured ([flutter] engine_release)`); nothing ever falls back to Google, and build.py runs no
-  downloaded script. `sdk install --check` prints `flutter precache P  ok|missing` for each platform.
+  downloaded script. `sdk install --check` prints `flutter precache P  ok|missing` for each platform
+  and `flutter tool  ok|not built`.
+- `sdk install` also builds Flutter's own tool ahead. Its launcher (`bin/internal/shared.{sh,bat}`) runs `dart pub upgrade` in
+  `packages/flutter_tools` whenever `bin/cache/flutter_tools.snapshot` is missing or `flutter_tools.stamp` (the revision and
+  `FLUTTER_TOOL_ARGS`) is stale, and no flag or variable makes that offline. So before any `flutter` command build.py runs the
+  checkout's `update_engine_version` and `update_dart_sdk` scripts against the served tree (when the Dart SDK is not in
+  place), then `dart pub get --offline --enforce-lockfile` there with a pub cache `PREFIX/flutter-tools-pub-cache` filled from
+  the packages of `packages/flutter_tools/pubspec.lock`, read from the deps checkout's `pub/hosted/` first and the machine's
+  pub cache second (the install stops naming each one neither holds), then writes the snapshot (`--snapshot-kind=app-jit`) and
+  the stamp the launcher would (quoted on Windows, as `shared.bat` writes it). The first `flutter` command then dials
+  nothing. `flutter precache-check` fails, naming the cause, when the snapshot or stamp is missing, the stamp's revision is not
+  the checkout's HEAD, or `pubspec.yaml` is newer than `pubspec.lock`.
 
 ## The SDK lock (`sdk`)
 
