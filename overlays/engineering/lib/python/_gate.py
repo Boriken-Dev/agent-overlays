@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import _affected as aff
+import _select
 import _slots
 import agent_tools as at
 
@@ -85,31 +86,93 @@ def glob_regex(pattern: str) -> re.Pattern:
     return re.compile("".join(out) + r"\Z")
 
 
-def changed_paths(repo: Path, config: at.Config) -> list[str] | None:
-    """Paths differing from REMOTE/MAIN, or None when that ref does not exist (every step then runs)."""
+def compare_rev(repo: Path, config: at.Config, base: str | None = None) -> tuple[str, bool] | None:
+    """(the revision changed paths are taken against, whether the working tree counts), or None when there is no
+    such ref. `[gate] changes` is `tip` (the default: REMOTE/MAIN against HEAD) or `branch` (the merge base of
+    REMOTE/MAIN and HEAD against the working tree, and the untracked files): a branch in progress is gated as it
+    stands."""
     remote = config.get("repo_guard", "remote", DEFAULT_REMOTE)
     main = config.get("repo_guard", "main", DEFAULT_MAIN)
-    done = subprocess.run(["git", "-C", str(repo), "diff", "--name-only", f"{remote}/{main}", "HEAD"],
+    ref = base or f"{remote}/{main}"
+    if config.get("gate", "changes", "tip") == "branch":
+        done = subprocess.run(["git", "-C", str(repo), "merge-base", ref, "HEAD"], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+        return (done.stdout.strip(), True) if done.returncode == 0 and done.stdout.strip() else None
+    done = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", ref + "^{commit}"],
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return (ref, False) if done.returncode == 0 else None
+
+
+def changed_paths(repo: Path, config: at.Config, base: str | None = None) -> list[str] | None:
+    """Paths differing from REMOTE/MAIN (or `base`), or None when that ref does not exist (every step then runs)."""
+    found = compare_rev(repo, config, base)
+    if found is None:
+        return None
+    rev, working = found
+    args = ["diff", "--name-only", rev] if working else ["diff", "--name-only", rev, "HEAD"]
+    done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8",
+                          errors="replace")
     if done.returncode:
         return None
-    return [line for line in done.stdout.splitlines() if line]
+    names = {line for line in done.stdout.splitlines() if line}
+    if working:
+        names |= set(git(repo, "ls-files", "-o", "--exclude-standard").splitlines())
+    return sorted(names)
 
 
-def wanted(step: dict[str, Any], changed: list[str] | None) -> bool:
-    patterns = step.get("when") or []
-    if not patterns or changed is None:
+def changed_lines(repo: Path, config: at.Config, base: str | None, paths: list[str]) -> list[str]:
+    """The added and removed lines of `paths` (and every line of an untracked one), without their `+`/`-`."""
+    found = compare_rev(repo, config, base)
+    if found is None or not paths:
+        return []
+    rev, working = found
+    existing = [p for p in paths if (repo / p).exists()]
+    out: list[str] = []
+    if existing:
+        args = ["diff", "-U0", rev] + ([] if working else ["HEAD"]) + ["--", *existing]
+        for line in git(repo, *args, check=False).splitlines():
+            if line[:1] in "+-" and line[:3] not in ("+++", "---"):
+                out.append(line[1:])
+    untracked = set(git(repo, "ls-files", "-o", "--exclude-standard").splitlines()) if working else set()
+    for path in existing:
+        if path in untracked:
+            out += (repo / path).read_text(encoding="utf-8", errors="replace").splitlines()
+    return out
+
+
+def path_hits(patterns: list[str], paths: list[str]) -> list[str]:
+    """The `paths` a list of globs selects: each matches one glob and no `!` glob. A `re:REGEX` entry is a regular
+    expression searched in the path."""
+    def matcher(pattern: str) -> Callable[[str], bool]:
+        if pattern.startswith("re:"):
+            return re.compile(pattern[3:]).search
+        return glob_regex(pattern).match
+
+    include = [matcher(p) for p in patterns if not p.startswith("!")]
+    exclude = [matcher(p[1:]) for p in patterns if p.startswith("!")]
+    return [x for x in paths if (not include or any(m(x) for m in include)) and not any(m(x) for m in exclude)]
+
+
+def wanted(step: dict[str, Any], changed: list[str] | None, lines: Callable[[list[str]], list[str]] | None = None) -> bool:
+    """Whether a step runs for the changed paths. `when` globs (`!glob` excludes); `when_lines` regexes over the
+    changed lines of the paths `when_lines_in` selects (default: every changed path). Either one is enough."""
+    patterns, regexes = step.get("when") or [], step.get("when_lines") or []
+    if (not patterns and not regexes) or changed is None:
         return True
-    regexes = [glob_regex(p) for p in patterns]
-    return any(rx.match(path) for path in changed for rx in regexes)
+    if patterns and path_hits(patterns, changed):
+        return True
+    if regexes and lines is not None:
+        scope = path_hits(step.get("when_lines_in") or [], changed) if step.get("when_lines_in") else changed
+        compiled = [re.compile(r) for r in regexes]
+        return any(rx.search(line) for line in lines(scope) for rx in compiled)
+    return False
 
 
 # --- affected packages --------------------------------------------------------------------------------------
 
 
-def affected_selection(step: dict[str, Any], worktree: Path, changed: list[str] | None, cache: dict[str, Any],
-                       ) -> tuple["aff.Selection", list[str], list[str]]:
-    """(the selection, the `--skip` filters of the `slow` entries, the report notes about them) for a step."""
+def workspace(step: dict[str, Any], worktree: Path, cache: dict[str, Any]) -> tuple[list["aff.Package"], str]:
+    """The packages of the step's workspace (`cargo metadata`, cached) and the workspace's folder under the top level."""
     cwd = worktree / step["cwd"] if step.get("cwd") else worktree
     key = str(cwd)
     if key not in cache:
@@ -119,26 +182,78 @@ def affected_selection(step: dict[str, Any], worktree: Path, changed: list[str] 
             raise aff.AffectedError(f"cargo is not available: {error}") from error
         top = Path(git(worktree, "rev-parse", "--show-toplevel"))
         cache[key] = (aff.packages_from_metadata(meta, top), aff.workspace_root_rel(meta, top))
-    packages, root_rel = cache[key]
+    return cache[key]
+
+
+def slow_list(step: dict[str, Any], config: at.Config | None) -> "_select.Slow | None":
+    """The step's `slow_file`: absolute, or relative to the folder that holds `.agents/`."""
+    name = step.get("slow_file")
+    if not name:
+        return None
+    path = Path(os.path.expandvars(os.path.expanduser(name)))
+    if not path.is_absolute():
+        base = config.project_path.parent.parent if config is not None and config.project_path else Path(".")
+        path = base / path
+    if not path.is_file():
+        raise GateError(f"step {step['name']}: slow_file {path} does not exist")
+    return _select.Slow.read(path)
+
+
+def affected_selection(step: dict[str, Any], worktree: Path, changed: list[str] | None, cache: dict[str, Any],
+                       config: at.Config | None = None) -> tuple["aff.Selection", list[str], list[str]]:
+    """(the selection, the `--skip` filters of the `slow` entries, the report notes about them) for a step."""
+    packages, root_rel = workspace(step, worktree, cache)
     regexes = [glob_regex(p) for p in aff.full_patterns(root_rel, step.get("full_when") or [])]
-    _, excluded = aff.split_excluded(aff.cargo_argv(step["run"]))
-    selection = aff.select(packages, changed, lambda path: any(rx.match(path) for rx in regexes), excluded)
-    skips, notes = aff.slow_skips(step.get("slow") or [], {p.name for p in packages}, selection)
+    excluded: set[str] = set()
+    if step.get("affected"):
+        _, excluded = aff.split_excluded(aff.cargo_argv(step["run"]))
+    owners = [(o["path"], o["package"]) for o in (config.get("gate", "owners", []) if config is not None else [])]
+    known = {p.name for p in packages}
+    for _, owner in owners:
+        if owner not in known:
+            raise aff.AffectedError(f"[gate] owners names {owner}, which is not a workspace package")
+    selection = aff.select(packages, changed, lambda path: any(rx.match(path) for rx in regexes), excluded, owners)
+    skips, notes = aff.slow_skips(step.get("slow") or [], known, selection)
     return selection, skips, notes
 
 
 def plan_affected(step: dict[str, Any], worktree: Path, changed: list[str] | None, *, full: bool,
                   cache: dict[str, Any], out: Path, say: Callable[[str], None], label: str | None = None,
-                  ) -> dict[str, Any] | None:
-    """The step as it should run, or None when no package is affected. A step without `affected` (or under `--full`)
-    is returned as it is. The choice and its reasons are said and written to `OUT/NAME.affected`."""
-    if not step.get("affected") or full:
-        return step
+                  config: at.Config | None = None) -> list[dict[str, Any]]:
+    """The steps to run for `step`: none when no package is affected, several when `by_rust_version` groups the
+    packages by toolchain. A step without `affected` (or under `--full`) is returned as it is, unless it has
+    `when_affected`: it then runs only when one of those packages is affected (`*`: any). The choice and its reasons
+    are said and written to `OUT/NAME.affected`."""
+    wait = step.get("when_affected")
+    if full or not (step.get("affected") or wait):
+        return [step]
     try:
-        selection, skips, notes = affected_selection(step, worktree, changed, cache)
-        planned = step
-        if not selection.full and selection.packages:
-            planned = {**step, "run": aff.rewrite(aff.cargo_argv(step["run"]), selection.packages, skips)}
+        selection, skips, notes = affected_selection(step, worktree, changed, cache, config)
+        packages = workspace(step, worktree, cache)[0]
+        if not step.get("affected"):
+            reached = selection.full or (bool(selection.packages) if "*" in wait else bool(set(wait) & set(selection.packages)))
+            line = f"AFFECTED {label or step['name']}: {'runs' if reached else 'skipped'} (needs {', '.join(wait)})"
+            say(line)
+            (out / f"{step['name']}.affected").write_text(line + "\n", encoding="utf-8", newline="")
+            return [step] if reached else []
+        slow = slow_list(step, config)
+        if slow is not None:
+            skips = skips + slow.rust
+        names = [p.name for p in packages if p.name not in aff.split_excluded(aff.cargo_argv(step["run"]))[1]] \
+            if selection.full else selection.packages
+        planned = [step]
+        if names and step.get("by_rust_version"):
+            planned = []
+            for toolchain, group in aff.toolchain_groups(packages, names, installed_toolchains()):
+                run = [t.replace("{toolchain}", toolchain) for t in aff.cargo_argv(step["run"])]
+                planned.append({**step, "name": f"{step['name']}_{toolchain}", "run": aff.rewrite(run, group, skips)})
+        elif names:
+            if selection.full and not skips:
+                planned = [step]
+            elif selection.full:
+                planned = [{**step, "run": aff.add_skips(aff.cargo_argv(step["run"]), skips)}]
+            else:
+                planned = [{**step, "run": aff.rewrite(aff.cargo_argv(step["run"]), names, skips)}]
     except aff.AffectedError as error:
         raise GateError(f"step {step['name']}: {error}") from error
     args = [x for n in selection.packages for x in ("-p", n)]
@@ -146,7 +261,45 @@ def plan_affected(step: dict[str, Any], worktree: Path, changed: list[str] | Non
     for line in lines:
         say(line)
     (out / f"{step['name']}.affected").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="")
-    return None if not selection.full and not selection.packages else planned
+    return [] if not selection.full and not selection.packages else planned
+
+
+def installed_toolchains() -> list[str]:
+    """The names `rustup toolchain list` prints; none when rustup is not there."""
+    try:
+        done = subprocess.run(["rustup", "toolchain", "list"], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace")
+    except OSError:
+        return []
+    return [line.split()[0] for line in done.stdout.splitlines() if line.strip()]
+
+
+def plan_step(step: dict[str, Any], worktree: Path, config: at.Config, changed: list[str] | None, base: str | None, *,
+              full: bool, cache: dict[str, Any], out: Path, say: Callable[[str], None], label: str | None = None,
+              ) -> list[dict[str, Any]]:
+    """What to run for `step`: [] with a `SKIP` line when no changed path or line wants it, no test file or no
+    package is reached; else the concrete steps (`select` files, `affected` packages)."""
+    name = label or step["name"]
+    if not full and not wanted(step, changed, lambda paths: changed_lines(worktree, config, base, paths)):
+        say(f"SKIP {name} (no changed path or line asks for it)")
+        return []
+    if step.get("select"):
+        why: list[str] = []
+        top = Path(git(worktree, "rev-parse", "--show-toplevel"))
+        try:
+            slow = slow_list(step, config)
+            found = _select.expand(step, top, changed or [], slow, why, full=full or changed is None)
+        except aff.AffectedError as error:
+            raise GateError(f"step {step['name']}: {error}") from error
+        (out / f"{step['name']}.select").write_text("".join(w + "\n" for w in why), encoding="utf-8", newline="")
+        if not found:
+            say(f"SKIP {name} (no test file is reached)")
+        return found
+    planned = plan_affected(step, worktree, changed, full=full, cache=cache, out=out, say=say, label=label,
+                            config=config)
+    if not planned:
+        say(f"SKIP {name} (no workspace package is affected)")
+    return planned
 
 
 # --- running one step ----------------------------------------------------------------------------------------
@@ -219,6 +372,18 @@ def run_step(step: dict[str, Any], worktree: Path, out: Path, slot: "_slots.Slot
 # --- gate run ------------------------------------------------------------------------------------------------
 
 
+class NoLock:
+    """The lock of a caller that already holds the gate lock (`--no-lock`): taking and releasing it do nothing."""
+
+    held = True
+
+    def acquire(self, max_wait: float | None = None) -> None:
+        pass
+
+    def release(self) -> None:
+        pass
+
+
 def lock_for(config: at.Config, label: str, every: float) -> _slots.GateLock:
     return _slots.GateLock(_slots.lock_path(config), label, every=every)
 
@@ -243,9 +408,12 @@ def step_list(config: at.Config, key: str, only: list[str]) -> list[dict[str, An
 def run_gate(worktree: Path, *, only: list[str] | None = None, out: Path | None = None, fail_fast: bool = False,
              lock: _slots.GateLock | None = None, lock_every: float = _slots.DEFAULT_LOCK_EVERY,
              slot_options: dict[str, Any] | None = None, say: Callable[[str], None] = print,
-             slot: "_slots.Slot | None" = None, full: bool = False) -> bool:
+             slot: "_slots.Slot | None" = None, full: bool = False, base: str | None = None,
+             plan_only: bool = False) -> bool:
     """Run the project's steps in `worktree`; True when none failed. Prints `PASS name`, `FAIL name` or
-    `SKIP name` per step. Takes the gate lock unless the caller already holds it. `full` ignores `affected`."""
+    `SKIP name` per step. Takes the gate lock unless the caller already holds it. `full` ignores `affected`. `base`
+    is the ref the changes are taken against (default REMOTE/MAIN). `plan_only` runs nothing and takes no lock: it
+    prints `PLAN name: command` for each step that would run, and the `SKIP`s."""
     worktree = worktree.resolve()
     config = at.load(worktree)
     steps = step_list(config, "steps", only or [])
@@ -256,32 +424,32 @@ def run_gate(worktree: Path, *, only: list[str] | None = None, out: Path | None 
         raise GateError(f"{worktree} is {problem}: refusing to pass a partial tree")
     out = (out or default_out(worktree))
     out.mkdir(parents=True, exist_ok=True)
-    changed = changed_paths(worktree, config)
-    own_lock = lock is None
-    lock = lock or lock_for(config, worktree.name, lock_every)
+    changed = changed_paths(worktree, config, base)
+    own_lock = lock is None and not plan_only
+    lock = lock or (None if plan_only else lock_for(config, worktree.name, lock_every))
     if own_lock:
         lock.acquire()
-    slot = slot or _slots.Slot(_slots.SlotConfig.from_config(config))
+    slot = slot or (None if plan_only else _slots.Slot(_slots.SlotConfig.from_config(config)))
     ok = True
     cache: dict[str, Any] = {}
     try:
         for step in steps:
-            if not wanted(step, changed):
-                say(f"SKIP {step['name']} (no changed path matches {', '.join(step['when'])})")
-                continue
-            planned = plan_affected(step, worktree, changed, full=full, cache=cache, out=out, say=say)
-            if planned is None:
-                say(f"SKIP {step['name']} (no workspace package is affected)")
-                continue
-            passed = run_step(planned, worktree, out, slot if step.get("slot") else None, slot_options or {})
-            say(f"{'PASS' if passed else 'FAIL'} {step['name']}" + ("" if passed else f"  (see {out / (step['name'] + '.verdict')})"))
-            if not passed:
-                ok = False
-                if fail_fast:
-                    break
+            for planned in plan_step(step, worktree, config, changed, base, full=full, cache=cache, out=out, say=say):
+                if plan_only:
+                    say(f"PLAN {planned['name']}: {shlex.join(argv_of(planned['run'], worktree))}")
+                    continue
+                passed = run_step(planned, worktree, out, slot if step.get("slot") else None, slot_options or {})
+                say(f"{'PASS' if passed else 'FAIL'} {planned['name']}" + ("" if passed else f"  (see {out / (planned['name'] + '.verdict')})"))
+                if not passed:
+                    ok = False
+                    if fail_fast:
+                        break
+            if not ok and fail_fast:
+                break
     finally:
-        for name in config.get("gate", "restore", []):
-            git(worktree, "checkout", "--", name, check=False)
+        if not plan_only:
+            for name in config.get("gate", "restore", []):
+                git(worktree, "checkout", "--", name, check=False)
         if own_lock:
             lock.release()
     say(f"logs: {out}")
@@ -351,27 +519,28 @@ def wsl_script(config: at.Config, name: str, steps: list[dict[str, Any]], archiv
 def run_wsl(worktree: Path, *, out: Path | None = None, lock: _slots.GateLock | None = None,
             lock_every: float = _slots.DEFAULT_LOCK_EVERY, slot: "_slots.Slot | None" = None,
             slot_options: dict[str, Any] | None = None, say: Callable[[str], None] = print,
-            full: bool = False) -> bool:
-    """The Linux leg. `full` ignores `affected`."""
+            full: bool = False, base: str | None = None, plan_only: bool = False) -> bool:
+    """The Linux leg. `full` ignores `affected`; a step with `when` or `when_lines` runs only for those changes (the
+    Linux-specific ones). `plan_only` prints `PLAN wsl:name: command` and runs nothing."""
     worktree = worktree.resolve()
     config = at.load(worktree)
     all_steps = config.get("gate", "wsl_steps", [])
     if not all_steps:
         raise GateError(f"{config.where('gate', 'wsl_steps')}: [gate] wsl_steps is required")
-    prefix = wsl_prefix(config)
+    prefix = None if plan_only else wsl_prefix(config)
     problem = unfinished(worktree)
     if problem:
         raise GateError(f"{worktree} is {problem}: refusing to pass a partial tree")
     out = out or default_out(worktree)
     out.mkdir(parents=True, exist_ok=True)
-    changed, cache, steps = changed_paths(worktree, config), {}, []
+    changed, cache, steps = changed_paths(worktree, config, base), {}, []
     for step in all_steps:
-        planned = plan_affected(step, worktree, changed, full=full, cache=cache, out=out, say=say,
-                                label=f"wsl:{step['name']}")
-        if planned is None:
-            say(f"SKIP wsl:{step['name']} (no workspace package is affected)")
-        else:
-            steps.append(planned)
+        steps += plan_step(step, worktree, config, changed, base, full=full, cache=cache, out=out, say=say,
+                           label=f"wsl:{step['name']}")
+    if plan_only:
+        for step in steps:
+            say(f"PLAN wsl:{step['name']}: {shlex.join(argv_of(step['run'], worktree))}")
+        return True
     if not steps:
         return True
     archive = out / "src.tar"
@@ -468,7 +637,7 @@ def merge_branch(repo: Path, branch: str, *, push: bool = True, out: Path | None
 
 
 def affected_report(worktree: Path, step_name: str = "", *, args_only: bool = False,
-                    say: Callable[[str], None] = print) -> None:
+                    say: Callable[[str], None] = print, base: str | None = None) -> None:
     """Say which packages a branch's changes reach, without running anything. With `step_name`, that step's
     `full_when` and `slow` apply (it may be in `steps` or `wsl_steps`). `args_only` prints just the cargo
     arguments: `-p a -p b`, `--workspace` for everything, nothing for no package (for scripts)."""
@@ -481,7 +650,7 @@ def affected_report(worktree: Path, step_name: str = "", *, args_only: bool = Fa
             raise GateError(f"no step named {step_name} in [gate] steps or wsl_steps")
         step = found[0]
     try:
-        selection, skips, notes = affected_selection(step, worktree, changed_paths(worktree, config), {})
+        selection, skips, notes = affected_selection(step, worktree, changed_paths(worktree, config, base), {}, config)
     except aff.AffectedError as error:
         raise GateError(str(error)) from error
     args = [x for n in selection.packages for x in ("-p", n)]

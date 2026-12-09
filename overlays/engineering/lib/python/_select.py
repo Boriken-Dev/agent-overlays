@@ -1,0 +1,197 @@
+"""Test-file selection for a gate step: which test files a branch's changes reach, and the `slow` list.
+
+Two selectors, both a step's `select` table, both pure over the changed paths and the files on disk:
+
+* `dart = "app"`: the Dart or Flutter tests under that folder that import a changed file (one level of `lib` between),
+  or are themselves changed, or name a changed asset or golden; all of them after a `pubspec`, `l10n.yaml` or
+  `.arb` change. The run command holds `{tests}`, replaced by the files relative to the folder.
+* `map = [{ match = REGEX, test = TEMPLATE }]`: a changed path matching a regex is tested by the file its template
+  names (backreferences `\\1`), when that file exists. The run command holds `{test}`, `{test_dir}` and `{test_stem}`.
+
+`batch = N` (default 60) splits the Dart files over several runs of the step; a `map` step runs once per file.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from _affected import AffectedError
+
+DART_LIT = re.compile(r"""['"]([^'"]+)['"]""")
+DART_STMT = re.compile(r"^\s*(?:import|export|part)\s+([^;]+);", re.M)
+DART_ALL = ("pubspec.yaml", "pubspec.lock", "l10n.yaml")
+# Folders of the Dart project whose files are neither tests nor what a test names.
+DART_NOT_ASSETS = ("build/", "tool/", "web_noise/", "native/")
+
+
+class Slow:
+    """The `slow_file` list: a bare entry is a libtest `--skip` filter; `flutter: x_test.dart` leaves a test file out
+    and `flutter: some name` leaves the tests of that name out. `#` starts a comment."""
+
+    def __init__(self, rust: list[str], dart_files: list[str], dart_names: list[str]) -> None:
+        self.rust, self.dart_files, self.dart_names = rust, dart_files, dart_names
+
+    @classmethod
+    def read(cls, path: Path) -> "Slow":
+        rust, files, names = [], [], []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            entry = line.split("#", 1)[0].strip()
+            if not entry:
+                continue
+            if entry.startswith("flutter:"):
+                entry = entry[len("flutter:"):].strip()
+                (files if entry.endswith(".dart") else names).append(entry)
+            else:
+                rust.append(entry)
+        return cls(rust, files, names)
+
+    def name_regex(self) -> str:
+        """A regular expression matching every test name but the slow ones; empty when no name is listed."""
+        if not self.dart_names:
+            return ""
+        return "^(?!.*(?:" + "|".join(re.escape(n) for n in self.dart_names) + ")).*"
+
+
+# --- Dart ----------------------------------------------------------------------------------------------------
+
+
+def _norm(path: str) -> str:
+    parts: list[str] = []
+    for seg in path.split("/"):
+        if seg == "..":
+            parts and parts.pop()
+        elif seg and seg != ".":
+            parts.append(seg)
+    return "/".join(parts)
+
+
+def dart_graph(app: Path) -> dict[str, set[str]]:
+    """file -> the files of the project it imports, relative to `app`, for every Dart file under lib/ and test/."""
+    pkg = re.search(r"^name:\s*(\S+)", (app / "pubspec.yaml").read_text(encoding="utf-8"), re.M).group(1)
+    edges: dict[str, set[str]] = {}
+    for sub in ("lib", "test"):
+        for path in (app / sub).rglob("*.dart"):
+            rel = path.relative_to(app).as_posix()
+            found = set()
+            for stmt in DART_STMT.findall(path.read_text(encoding="utf-8", errors="replace")):
+                for lit in DART_LIT.findall(stmt):
+                    if lit.startswith(f"package:{pkg}/"):
+                        found.add("lib/" + lit[len(f"package:{pkg}/"):])
+                    elif lit.endswith(".dart") and not lit.startswith(("dart:", "package:")):
+                        found.add(_norm((Path(rel).parent / lit).as_posix()))
+            edges[rel] = found
+    return edges
+
+
+def dart_tests(app: Path, appfiles: list[str], why: list[str]) -> list[str]:
+    """The test files under `app` the changed files (relative to `app`) reach."""
+    edges = dart_graph(app)
+    tests = sorted(k for k in edges if k.startswith("test/") and k.endswith("_test.dart"))
+    if any(f in DART_ALL or "l10n" in f.split("/") or f.endswith(".arb") for f in appfiles):
+        why.append("flutter: pubspec or l10n changed: every test")
+        return tests
+    chosen: set[str] = set()
+    changed = {f for f in appfiles if f.endswith(".dart")}
+    for f in sorted(changed):
+        if f in tests:
+            chosen.add(f)
+            why.append(f"flutter: {f} changed")
+    first = {k for k, v in edges.items() if v & changed}  # a file that imports a changed one
+    for t in tests:
+        direct, via = edges[t] & changed, edges[t] & first
+        if direct:
+            chosen.add(t)
+            why.append(f"flutter: {t} imports {sorted(direct)[0]}")
+        elif via:
+            chosen.add(t)
+            why.append(f"flutter: {t} imports {sorted(via)[0]}, which imports a changed file")
+    texts: dict[str, str] = {}
+
+    def text(t: str) -> str:
+        return texts.setdefault(t, (app / t).read_text(encoding="utf-8", errors="replace"))
+
+    for f in appfiles:
+        if f.endswith(".dart") or f.startswith(DART_NOT_ASSETS) or not f.startswith(("test/", "assets/", "lib/")):
+            continue
+        golden = f.endswith(".png") and f.startswith("test/")
+        found = False
+        for t in tests:
+            if Path(f).name in text(t) or (Path(f).stem in text(t) and golden):
+                chosen.add(t)
+                found = True
+                why.append(f"flutter: {t} names {f}")
+        if golden and not found:
+            chosen.update(t for t in tests if "matchesGoldenFile" in text(t) or "olden" in text(t))
+            why.append(f"flutter: golden {f} is named by no test: every golden test")
+    return sorted(chosen)
+
+
+# --- map -----------------------------------------------------------------------------------------------------
+
+
+def mapped_tests(top: Path, rules: list[dict[str, str]], changed: list[str]) -> list[str]:
+    """The files the `map` rules name for the changed paths, that exist; in sorted order, once each."""
+    found: set[str] = set()
+    for path in changed:
+        for rule in rules:
+            try:
+                hit = re.fullmatch(rule["match"], path)
+            except re.error as error:
+                raise AffectedError(f"select.map: {rule['match']!r} is not a regular expression: {error}") from None
+            if hit:
+                test = hit.expand(rule["test"])
+                if (top / test).is_file():
+                    found.add(test)
+    return sorted(found)
+
+
+# --- the step ------------------------------------------------------------------------------------------------
+
+
+def _argv(run: Any) -> list[str]:
+    import shlex
+    return list(run) if isinstance(run, list) else shlex.split(run)
+
+
+def expand(step: dict[str, Any], top: Path, changed: list[str], slow: Slow | None, why: list[str], *,
+           full: bool = False) -> list[dict[str, Any]]:
+    """The concrete steps for a step with `select`: none when no test is reached. `top` is the repository top level."""
+    select = step["select"]
+    argv = _argv(step["run"])
+    skipped: set[str] = set(slow.dart_files) if slow and not full else set()
+    if select.get("dart"):
+        folder = select["dart"].strip("/")
+        prefix = folder + "/"
+        app = top / folder
+        if full:
+            files = sorted(k for k in dart_graph(app) if k.startswith("test/") and k.endswith("_test.dart"))
+        else:
+            files = dart_tests(app, [f[len(prefix):] for f in changed if f.startswith(prefix)], why)
+        files = [t for t in files if Path(t).name not in skipped]
+        regex = slow.name_regex() if slow and not full else ""
+        if "{tests}" not in argv:
+            raise AffectedError("`select.dart` needs `{tests}` in the step's run")
+        runs = [(files[i:i + select.get("batch", 60)]) for i in range(0, len(files), select.get("batch", 60))]
+        out = []
+        for n, batch in enumerate(runs, 1):
+            i = argv.index("{tests}")
+            new = argv[:i] + (["--name", regex] if regex else []) + batch + argv[i + 1:]
+            out.append({**step, "run": new, "name": step["name"] if len(runs) == 1 else f"{step['name']}_{n}"})
+        why.append(f"flutter: {len(files)} test files selected for {step['name']}")
+        return out
+    if select.get("map"):
+        files = mapped_tests(top, select["map"], changed)
+        out = []
+        for path in files:
+            p = Path(path)
+            repl = {"{test}": path, "{test_dir}": p.parent.as_posix(), "{test_stem}": p.stem}
+            new = argv
+            for key, value in repl.items():
+                new = [a.replace(key, value) for a in new]
+            out.append({**step, "run": new, "name": f"{step['name']}_{p.stem}"})
+        return out
+    raise AffectedError("`select` needs `dart` or `map`")

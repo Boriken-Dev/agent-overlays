@@ -192,7 +192,7 @@ def test_the_linux_leg_script_runs_only_the_affected_packages(ws, tmp_path):
     out.mkdir()
     planned = _gate.plan_affected({"name": "test", "run": TEST, "affected": True}, repo, ["crates/leaf/src/lib.rs"],
                                   full=False, cache={}, out=out, say=lambda line: None, label="wsl:test")
-    assert planned["run"][:4] == ["cargo", "test", "-p", "leaf"]
+    assert planned[0]["run"][:4] == ["cargo", "test", "-p", "leaf"]
 
 
 def test_full_goes_through_the_command_line(ws, tmp_path, capsys):

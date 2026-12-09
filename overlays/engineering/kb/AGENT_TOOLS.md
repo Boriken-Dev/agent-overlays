@@ -106,7 +106,7 @@ this machine. With no command it only waits for a slot.
 - The state files are those of earlier `build_slot.py` scripts, so old and new callers share one limit and one gate and
   may run at the same time.
 
-### `gate run WORKTREE [--step NAME]... [--out DIR] [--fail-fast] [--full]`
+### `gate run WORKTREE [--step NAME]... [--out DIR] [--fail-fast] [--full] [--base REF] [--plan]`
 
 Runs `[gate] steps`. Refuses a tree in the middle of a rebase, merge or cherry-pick or with unmerged paths. Takes the
 gate lock (`[gate] lock`, a `mkdir` lock with a `holder` file inside; it waits, naming the holder), runs each step through
@@ -115,7 +115,7 @@ gate lock (`[gate] lock`, a `mkdir` lock with a `holder` file inside; it waits, 
 matches one of its globs (every step runs when that ref does not exist). Each step's log and verdict are in `--out`
 (default `gate_NAME` under the temporary directory). Exit 1 when a step failed.
 
-### `gate wsl WORKTREE [--out DIR] [--full]`
+### `gate wsl WORKTREE [--out DIR] [--full] [--base REF] [--plan]`
 
 Runs `[gate] wsl_steps` in a Linux distribution on a `git archive` of HEAD, under the same lock: the archive is unpacked
 into `[wsl] home`/`gate_NAME`, each step runs there with `CARGO_TARGET_DIR` set beside it and `CARGO_BUILD_JOBS` from
@@ -148,7 +148,24 @@ the set. The step must not name `-p` itself.
 With no package reached the step is `SKIP`. The package list and the file or dependency behind each package are printed
 and written to `OUT/NAME.affected`. `--full` on `gate run`, `gate wsl` and `gate merge` ignores `affected` and `slow`.
 
-### `gate affected WORKTREE [--step NAME] [--args]`
+### Planning a branch
+
+Keys that let a step follow the change set (see the gate skill for the rules in prose):
+
+| Where | Key | Meaning |
+| --- | --- | --- |
+| `[gate]` | `changes` | `tip` (default) or `branch`: the merge base against the working tree and untracked files |
+| `[gate]` | `owners` | `[{ path, package }]`: files outside every package that a package's tests load |
+| step | `when`, `when_lines`, `when_lines_in` | globs (`!` excludes, `re:` is a regex) and regexes over changed lines; also on `wsl_steps` |
+| step | `when_affected` | package names (`*` any) one of which must be reached for a plain step to run |
+| step | `slow_file` | a list of tests left out (`--skip`, `flutter:` entries); ignored by `--full` |
+| step | `by_rust_version` | one step per `rust-version`, `{toolchain}` in the run |
+| step | `select` | `{ dart = DIR, batch = N }` (`{tests}`) or `{ map = [{ match, test }] }` (`{test}`, `{test_dir}`, `{test_stem}`) |
+
+`gate run --plan` and `gate wsl --plan` print `PLAN name: command` for each step that would run and a `SKIP` line, with
+the reason, for each that would not, taking no lock; `--base REF` names the ref the changes are taken against.
+
+### `gate affected WORKTREE [--step NAME] [--args] [--base REF]`
 
 Prints the same selection and reasons without running a step; `--step` applies that step's `full_when` and `slow`.
 `--args` prints only the cargo arguments, for a run on another host: `-p a -p b` (then `-- --skip X` for the

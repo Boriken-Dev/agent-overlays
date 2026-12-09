@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 from dataclasses import dataclass, field
@@ -32,6 +33,7 @@ class Package:
     name: str
     dir: str  # relative to the repository top level, "" when the package is the top level itself
     deps: set[str] = field(default_factory=set)
+    rust_version: str = ""  # the manifest's rust-version, "" when it names none
 
 
 @dataclass
@@ -59,7 +61,8 @@ def _rel(path: str, top: Path) -> str:
 
 def packages_from_metadata(meta: dict[str, Any], top: Path) -> list[Package]:
     """The workspace's packages; `top` is the repository top level that changed paths are relative to."""
-    found = [Package(p["name"], _rel(str(Path(p["manifest_path"]).parent), top)) for p in meta["packages"]]
+    found = [Package(p["name"], _rel(str(Path(p["manifest_path"]).parent), top), rust_version=p.get("rust_version") or "")
+             for p in meta["packages"]]
     names = {p.name for p in found}
     for package, raw in zip(found, meta["packages"]):
         package.deps = {d["name"] for d in raw.get("dependencies", []) if d["name"] in names} - {package.name}
@@ -88,9 +91,10 @@ def _owner(path: str, packages: list[Package]) -> Package | None:
 
 
 def select(packages: list[Package], changed: list[str] | None, is_full: Callable[[str], bool],
-           excluded: set[str] = frozenset()) -> Selection:
+           excluded: set[str] = frozenset(), owners: list[tuple[str, str]] = ()) -> Selection:
     """The packages to test for `changed` (paths relative to the top level; None when there is nothing to compare
-    with). `is_full` says a path means the whole workspace."""
+    with). `is_full` says a path means the whole workspace. `owners` are (path prefix, package) pairs for files that
+    belong to no package but that a package's tests load."""
     if changed is None:
         return Selection(full=True, why_full="there is no REMOTE/MAIN ref to compare against")
     for path in changed:
@@ -100,7 +104,12 @@ def select(packages: list[Package], changed: list[str] | None, is_full: Callable
     for path in changed:
         owner = _owner(path, packages)
         if owner is None:
-            selection.outside.append(path)
+            named = next((name for prefix, name in owners if path.startswith(prefix)), None)
+            if named is None:
+                selection.outside.append(path)
+            else:
+                selection.direct.add(named)
+                selection.reasons.setdefault(named, []).append(path)
         else:
             selection.direct.add(owner.name)
             selection.reasons.setdefault(owner.name, []).append(path)
@@ -115,6 +124,29 @@ def select(packages: list[Package], changed: list[str] | None, is_full: Callable
                 queue.append(package.name)
     selection.packages = [p.name for p in packages if p.name in affected and p.name not in excluded]
     return selection
+
+
+def toolchain_groups(packages: list[Package], names: list[str], installed: list[str]) -> list[tuple[str, list[str]]]:
+    """`names` grouped by their manifest's rust-version, lowest first, as (toolchain, packages). The toolchain is the
+    installed rustup name that matches the version (`1.89` or `1.89.0`), else `<version>.0`; a package that names no
+    version is under `stable`, last."""
+    groups: dict[str, list[str]] = {}
+    for package in packages:
+        if package.name in names:
+            groups.setdefault(package.rust_version, []).append(package.name)
+
+    def key(version: str) -> tuple[int, ...]:
+        return tuple(int(x) for x in re.findall(r"\d+", version)) if version else (10 ** 6,)
+
+    def toolchain(version: str) -> str:
+        if not version:
+            return "stable"
+        for candidate in (version, version + ".0"):
+            if any(name.startswith(candidate + "-") for name in installed):
+                return candidate
+        return version + ".0" if version.count(".") == 1 else version
+
+    return [(toolchain(v), sorted(groups[v])) for v in sorted(groups, key=key)]
 
 
 # --- the step's command ---------------------------------------------------------------------------------------
@@ -184,8 +216,15 @@ def rewrite(argv: list[str], names: list[str], skips: list[str]) -> list[str]:
             raise AffectedError("an `affected` step names no `-p` of its own: use `--workspace`")
     argv = [t for t in argv if t not in ("--workspace", "--all")]
     argv = argv[:sub + 1] + [x for name in names for x in ("-p", name)] + argv[sub + 1:]
+    return add_skips(argv, skips)
+
+
+def add_skips(argv: list[str], skips: list[str]) -> list[str]:
+    """`argv` of a `cargo test` with `--skip FILTER` for each filter, after `--`."""
+    argv = list(argv)
     if skips:
-        if sub < len(argv) and argv[sub] != "test":
+        sub = subcommand_index(argv)
+        if argv[sub] != "test":
             raise AffectedError("`slow` applies to a `cargo test` step")
         if "--" not in argv:
             argv.append("--")

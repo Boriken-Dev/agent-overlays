@@ -30,9 +30,14 @@ LOCAL_ENV = "AGENT_TOOLS_LOCAL"
 
 # A schema value is a type, a tuple of types, a list holding the schema of its elements
 # (a table, or a type), or a dict (a table). `Any` accepts anything.
-_AFFECTED = {"affected": bool, "full_when": [str], "slow": [{"package": str, "skip": (str, list)}]}
-_STEP = {"name": str, "run": (str, list), "when": [str], "env": {"*": str}, "slot": bool, "cwd": str, **_AFFECTED}
-_WSL_STEP = {"name": str, "run": (str, list), "env": {"*": str}, "cwd": str, **_AFFECTED}
+_AFFECTED = {"affected": bool, "full_when": [str], "slow": [{"package": str, "skip": (str, list)}],
+             "slow_file": str, "when_affected": [str], "by_rust_version": bool,
+             "select": {"dart": str, "batch": int, "map": [{"match": str, "test": str}]}}
+# A step is wanted when a changed path matches `when` (a leading `!` excludes) or a changed line of a path matching
+# `when_lines_in` matches a `when_lines` regex.
+_WHEN = {"when": [str], "when_lines": [str], "when_lines_in": [str]}
+_STEP = {"name": str, "run": (str, list), "env": {"*": str}, "slot": bool, "cwd": str, **_WHEN, **_AFFECTED}
+_WSL_STEP = {"name": str, "run": (str, list), "env": {"*": str}, "cwd": str, **_WHEN, **_AFFECTED}
 _RULE = {"path": str, "how": str, "run": (str, list)}
 
 PROJECT_SCHEMA: dict[str, Any] = {
@@ -47,7 +52,8 @@ PROJECT_SCHEMA: dict[str, Any] = {
         "ci_find_timeout": int,
         "scan_allow": [{"path": str, "ref": str, "kind": str, "reason": str}],
     },
-    "gate": {"steps": [_STEP], "restore": [str], "wsl_steps": [_WSL_STEP]},
+    "gate": {"steps": [_STEP], "restore": [str], "wsl_steps": [_WSL_STEP], "changes": str,
+             "owners": [{"path": str, "package": str}]},
     "merge": {"rules": [_RULE]},
     "worktrees": {"root": str},
 }

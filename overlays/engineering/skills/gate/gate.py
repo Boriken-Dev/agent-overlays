@@ -95,6 +95,18 @@ class Gate(LoggingArgs, Cli):
         "Ignore `affected`: run every step on the whole workspace (a merge batch, a deploy, a release)."
         ("--full",)
 
+        base: str = ""
+        "The ref the changes are taken against (default REMOTE/MAIN)."
+        ("--base",)
+
+        plan: bool = False
+        "Run nothing and take no lock: print what each step would run (`PLAN name: command`) and what it skips."
+        ("--plan",)
+
+        no_lock: bool = False
+        "The caller already holds the gate lock (a script with its own): take none."
+        ("--no-lock",)
+
         def slot_options(self) -> dict:
             options = {"max_wait": self.max_wait}
             if self.limit:
@@ -122,7 +134,8 @@ class Gate(LoggingArgs, Cli):
             return _guarded(lambda: 0 if _gate.run_gate(
                 Path(self.worktree), only=list(self.step), out=Path(self.out) if self.out else None,
                 fail_fast=self.fail_fast, lock_every=self.lock_every, slot_options=self.slot_options(),
-                full=self.full) else 1)
+                full=self.full, base=self.base or None, plan_only=self.plan,
+                lock=_gate.NoLock() if self.no_lock else None) else 1)
 
     class Wsl(_Common):
         """Run the Linux leg: the project's wsl_steps on an archive of HEAD."""
@@ -136,7 +149,8 @@ class Gate(LoggingArgs, Cli):
         def __call__(self) -> int:
             return _guarded(lambda: 0 if _gate.run_wsl(
                 Path(self.worktree), out=Path(self.out) if self.out else None, lock_every=self.lock_every,
-                slot_options=self.slot_options(), full=self.full) else 1)
+                slot_options=self.slot_options(), full=self.full, base=self.base or None, plan_only=self.plan,
+                lock=_gate.NoLock() if self.no_lock else None) else 1)
 
     class Merge(_Common):
         """Fast-forward main to a branch, run both legs, push through repo-guard."""
@@ -180,8 +194,13 @@ class Gate(LoggingArgs, Cli):
         "Print only the cargo arguments (`-p a -p b`, `--workspace` for all, nothing for none)."
         ("--args",)
 
+        base: str = ""
+        "The ref the changes are taken against (default REMOTE/MAIN)."
+        ("--base",)
+
         def __call__(self) -> int:
-            return _guarded(lambda: _gate.affected_report(Path(self.worktree), self.step, args_only=self.args) or 0)
+            return _guarded(lambda: _gate.affected_report(Path(self.worktree), self.step, args_only=self.args,
+                                                              base=self.base or None) or 0)
 
     class Lock(Cmd):
         """Run a command while holding the gate lock."""

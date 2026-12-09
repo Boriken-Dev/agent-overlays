@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- engineering: `gate` plans a branch the way a hand-written scoped gate does, each part a project setting: `[gate] changes =
+  "branch"` (merge base against the working tree and untracked files), `owners` (files outside any package that a package's
+  tests load), `when` with `!glob` and `re:` entries and `when_lines` over changed lines (also on `wsl_steps`, so the Linux
+  leg runs only for Linux changes), `when_affected`, `slow_file`, `by_rust_version` (one step per `rust-version`),
+  `select` (the Dart tests that import a changed file, and a changed script's own test file), `--base REF`, `--plan` (print
+  each step's command or skip reason, run nothing, take no lock) and `--no-lock`.
 - engineering: a repository that implements the public `.agents` convention commits a `.leak-check-allow` naming, per file
   glob and exact phrase (`.agents/skills`, `.agents/AGENTS.md`, the bare folder, ...), which occurrences of `.agents` are not
   leaks, each entry with a required reason. A path into the private store is never allowed, the report counts what each entry

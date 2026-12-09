@@ -53,3 +53,32 @@ files, `.cargo/` or a path in the step's `full_when` runs the whole workspace.
   happens once per merge batch, deploy or release, not per branch.
 - **A script's list.** `gate affected WORKTREE [--step NAME] --args` prints `-p a -p b` (`--workspace` for all, nothing
   for none) for a manual run on another host; without `--args` it prints the reasons.
+
+## A branch in progress, Dart tests, the Linux leg
+
+Settings, all in the project's `agent-tools.toml`, that make `gate run` plan a branch the way a hand-written gate script
+does; none is specific to a project.
+
+- **Changes.** `[gate] changes = "branch"` takes the changed files as the merge base of REMOTE/MAIN and HEAD against the
+  working tree plus the untracked files, so a branch not yet committed is gated as it stands (default `"tip"`:
+  REMOTE/MAIN against HEAD). `--base REF` names another ref on `run`, `wsl` and `affected`.
+- **Owners.** `[gate] owners = [{ path = "examples/providers/", package = "canoa-host" }]`: a changed file in no package
+  that starts with `path` counts as a change of `package`, for tests that load files from outside any package.
+- **Which steps.** `when` takes `!glob` to exclude and `re:REGEX` to search a path. `when_lines = ["regex"]` (with
+  `when_lines_in = ["**/*.rs"]`) wants the step when a changed or removed line matches; either is enough. A `wsl_step`
+  takes the same keys, so the Linux leg runs only for Linux changes: `when = ["re:(?i)unix|linux|pty"]`,
+  `when_lines = ["cfg\\([^)]*(unix|target_os\\s*=\\s*\"linux\")"]`. `when_affected = ["pkg", ...]` (`"*"`: any) runs a
+  plain command only when one of those packages is reached, with `affected = true` it also selects packages.
+- **Slow tests.** `slow_file = "tools/slow.txt"` (absolute, `~`, or relative to the folder holding `.agents/`): one entry
+  per line, `#` comments; a bare entry is a `--skip` filter on a `cargo test` step (always, also for a whole-workspace
+  run); `flutter: x_test.dart` leaves a Dart test file out of a `select.dart` step and `flutter: some name` leaves the
+  tests of that name out (`--name REGEX`). `--full` ignores the file.
+- **Toolchains.** `by_rust_version = true` with `{toolchain}` in the run (`cargo +{toolchain} clippy --workspace ...`)
+  runs one step per manifest `rust-version` (`NAME_1.89`), each on its own packages; `stable` for none.
+- **Test files.** `select = { dart = "app", batch = 60 }` with `{tests}` in the run: the Dart tests under `app/` that
+  import a changed file (directly or through one `lib` file), are changed, or name a changed asset or golden; all of them
+  after a `pubspec`, `l10n.yaml` or `.arb` change; none means `SKIP`. `select = { map = [{ match = "REGEX", test =
+  "TEMPLATE" }] }` runs the step once per existing file a changed path maps to, with `{test}`, `{test_dir}` and
+  `{test_stem}` in the run (a script's own test for the script).
+- **Looking.** `gate run WORKTREE --plan` (and `gate wsl --plan`) takes no lock, runs nothing and prints each step's
+  command (`PLAN name: ...`) or why it is skipped.
