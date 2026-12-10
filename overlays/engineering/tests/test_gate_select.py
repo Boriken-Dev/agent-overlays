@@ -198,6 +198,25 @@ def test_the_slow_file_leaves_a_test_file_and_names_out_of_the_selection(repo, t
     assert "slow_test.dart" not in plan and "--name '^(?!.*(?:a\\ long\\ name)).*'" in plan
 
 
+def test_exclude_and_only_split_a_selection_by_glob(repo, tmp_path):
+    dart_app(repo)
+    (repo / "app" / "test" / "page_web_test.dart").write_text("import 'package:demo/model.dart';\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "chore: web test")
+    git(repo, "push", "-q", "origin", "main")
+    change(repo, "app/lib/model.dart")
+    base = {**FLUTTER, "select": {"dart": "app", "batch": 10}}
+    write_project(repo, [{**base, "select": {**base["select"], "exclude": ["**/*_web_test.dart"]}}])
+    ok, lines = run(repo, tmp_path / "out", plan_only=True)
+    assert "page_web_test" not in lines[0] and "model_test.dart" in lines[0]
+    write_project(repo, [{**base, "select": {**base["select"], "only": ["**/*_web_test.dart"]}}])
+    ok, lines = run(repo, tmp_path / "out", plan_only=True)
+    assert lines[0] == "PLAN flutter: flutter test --no-pub test/page_web_test.dart"
+    write_project(repo, [{**base, "select": {**base["select"], "only": ["**/nothing_test.dart"]}}])
+    ok, lines = run(repo, tmp_path / "out", plan_only=True)
+    assert lines[0].startswith("SKIP flutter")
+
+
 def test_a_branch_that_reaches_no_dart_test_skips_the_step(repo, tmp_path):
     dart_app(repo)
     change(repo, "docs/x.md")

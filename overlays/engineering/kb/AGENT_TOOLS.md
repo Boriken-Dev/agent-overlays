@@ -160,7 +160,7 @@ Keys that let a step follow the change set (see the gate skill for the rules in 
 | step | `when_affected` | package names (`*` any) one of which must be reached for a plain step to run |
 | step | `slow_file` | a list of tests left out (`--skip`, `flutter:` entries); ignored by `--full` |
 | step | `by_rust_version` | one step per `rust-version`, `{toolchain}` in the run |
-| step | `select` | `{ dart = DIR, batch = N }` (`{tests}`) or `{ map = [{ match, test }] }` (`{test}`, `{test_dir}`, `{test_stem}`) |
+| step | `select` | `{ dart = DIR, batch = N, exclude = [GLOB], only = [GLOB] }` (`{tests}`) or `{ map = [{ match, test }] }` (`{test}`, `{test_dir}`, `{test_stem}`) |
 
 `gate run --plan` and `gate wsl --plan` print `PLAN name: command` for each step that would run and a `SKIP` line, with
 the reason, for each that would not, taking no lock; `--base REF` names the ref the changes are taken against.

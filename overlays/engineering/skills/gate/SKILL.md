@@ -77,7 +77,9 @@ does; none is specific to a project.
   runs one step per manifest `rust-version` (`NAME_1.89`), each on its own packages; `stable` for none.
 - **Test files.** `select = { dart = "app", batch = 60 }` with `{tests}` in the run: the Dart tests under `app/` that
   import a changed file (directly or through one `lib` file), are changed, or name a changed asset or golden; all of them
-  after a `pubspec`, `l10n.yaml` or `.arb` change; none means `SKIP`. `select = { map = [{ match = "REGEX", test =
+  after a `pubspec`, `l10n.yaml` or `.arb` change; none means `SKIP`. `exclude = ["**/*_web_test.dart"]` leaves the files its globs match out of that selection and
+  `only = [...]` keeps just those (globs match the path relative to the `dart` folder: two steps over one folder, one
+  for the VM and one `only` for the browser tests). `select = { map = [{ match = "REGEX", test =
   "TEMPLATE" }] }` runs the step once per existing file a changed path maps to, with `{test}`, `{test_dir}` and
   `{test_stem}` in the run (a script's own test for the script).
 - **Looking.** `gate run WORKTREE --plan` (and `gate wsl --plan`) takes no lock, runs nothing and prints each step's

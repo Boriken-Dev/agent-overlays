@@ -32,7 +32,7 @@ LOCAL_ENV = "AGENT_TOOLS_LOCAL"
 # (a table, or a type), or a dict (a table). `Any` accepts anything.
 _AFFECTED = {"affected": bool, "full_when": [str], "slow": [{"package": str, "skip": (str, list)}],
              "slow_file": str, "when_affected": [str], "by_rust_version": bool,
-             "select": {"dart": str, "batch": int, "map": [{"match": str, "test": str}]}}
+             "select": {"dart": str, "batch": int, "exclude": [str], "only": [str], "map": [{"match": str, "test": str}]}}
 # A step is wanted when a changed path matches `when` (a leading `!` excludes) or a changed line of a path matching
 # `when_lines_in` matches a `when_lines` regex.
 _WHEN = {"when": [str], "when_lines": [str], "when_lines_in": [str]}

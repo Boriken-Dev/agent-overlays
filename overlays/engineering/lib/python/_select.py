@@ -8,6 +8,9 @@ Two selectors, both a step's `select` table, both pure over the changed paths an
 * `map = [{ match = REGEX, test = TEMPLATE }]`: a changed path matching a regex is tested by the file its template
   names (backreferences `\\1`), when that file exists. The run command holds `{test}`, `{test_dir}` and `{test_stem}`.
 
+`exclude = [GLOB, ...]` leaves the files a glob matches out of a `dart` selection and `only = [GLOB, ...]` keeps just those
+(a glob is matched against the path relative to the `dart` folder, `*` crossing `/`, a leading `**/` also matching none).
+
 `batch = N` (default 60) splits the Dart files over several runs of the step; a `map` step runs once per file.
 
 Standard library only.
@@ -15,6 +18,7 @@ Standard library only.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 from pathlib import Path
 from typing import Any
@@ -130,6 +134,22 @@ def dart_tests(app: Path, appfiles: list[str], why: list[str]) -> list[str]:
     return sorted(chosen)
 
 
+def _glob(path: str, pattern: str) -> bool:
+    if fnmatch.fnmatchcase(path, pattern):
+        return True
+    return pattern.startswith("**/") and fnmatch.fnmatchcase(path, pattern[3:])
+
+
+def filter_tests(files: list[str], select: dict[str, Any]) -> list[str]:
+    """`files` without the `exclude` globs' matches and, when `only` is given, with just the `only` globs' matches."""
+    for key in ("exclude", "only"):
+        if not isinstance(select.get(key, []), list):
+            raise AffectedError(f"select.{key} must be a list of globs")
+    only, exclude = select.get("only"), select.get("exclude") or []
+    return [f for f in files
+            if not any(_glob(f, g) for g in exclude) and (only is None or any(_glob(f, g) for g in only))]
+
+
 # --- map -----------------------------------------------------------------------------------------------------
 
 
@@ -171,7 +191,7 @@ def expand(step: dict[str, Any], top: Path, changed: list[str], slow: Slow | Non
             files = sorted(k for k in dart_graph(app) if k.startswith("test/") and k.endswith("_test.dart"))
         else:
             files = dart_tests(app, [f[len(prefix):] for f in changed if f.startswith(prefix)], why)
-        files = [t for t in files if Path(t).name not in skipped]
+        files = [t for t in filter_tests(files, select) if Path(t).name not in skipped]
         regex = slow.name_regex() if slow and not full else ""
         if "{tests}" not in argv:
             raise AffectedError("`select.dart` needs `{tests}` in the step's run")
