@@ -307,7 +307,8 @@ def plan_step(step: dict[str, Any], worktree: Path, config: at.Config, changed: 
 
 def argv_of(run: Any, worktree: Path) -> list[str]:
     parts = list(run) if isinstance(run, list) else shlex.split(run)
-    return [part.replace("{worktree}", str(worktree)) for part in parts]
+    # Forward slashes, as {test_dir}: a `sh -c` script re-reads the path, and a backslash there is an escape.
+    return [part.replace("{worktree}", worktree.as_posix()) for part in parts]
 
 
 def summarized(argv: list[str], log: Path, cwd: Path, env: dict[str, str]) -> tuple[int, str]:
@@ -348,7 +349,7 @@ def run_step(step: dict[str, Any], worktree: Path, out: Path, slot: "_slots.Slot
              slot_options: dict[str, Any]) -> bool:
     name = step["name"]
     cwd = worktree / step["cwd"] if step.get("cwd") else worktree
-    env = {key: value.replace("{worktree}", str(worktree)) for key, value in (step.get("env") or {}).items()}
+    env = {key: value.replace("{worktree}", worktree.as_posix()) for key, value in (step.get("env") or {}).items()}
     argv = argv_of(step["run"], worktree)
     log = out / f"{name}.log"
     held = slot is not None

@@ -157,7 +157,7 @@ def test_env_cwd_and_worktree_are_substituted(repo, tmp_path):
     write_project(repo, [py_step("env", code, env={"WHERE": "{worktree}/x"}, cwd="src")])
     ok, _ = run(repo, tmp_path / "out")
     seen = (repo / "src" / "seen.txt").read_text(encoding="utf-8")
-    assert ok and seen.startswith(str(repo.resolve()) + "/x|") and seen.endswith("src")
+    assert ok and seen.startswith(repo.resolve().as_posix() + "/x|") and seen.endswith("src")
 
 
 def test_restore_checks_a_file_out_again(repo, tmp_path):
@@ -435,3 +435,11 @@ def test_merge_needs_main_checked_out(repo, tmp_path, guard):
     git(repo, "checkout", "-q", "feat")
     with pytest.raises(_gate.GateError, match="is on feat, not main"):
         merge(repo, "feat", tmp_path, guard)
+
+
+def test_worktree_is_given_with_forward_slashes_so_a_shell_script_keeps_it():
+    from pathlib import PureWindowsPath
+
+    where = PureWindowsPath(r"C:\Users\someone\wt")
+    assert _gate.argv_of(["sh", "-c", "tool '{worktree}'"], where) == ["sh", "-c", "tool 'C:/Users/someone/wt'"]
+    assert _gate.argv_of("tool {worktree}/a", where) == ["tool", "C:/Users/someone/wt/a"]
