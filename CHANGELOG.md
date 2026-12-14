@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- engineering: `leak-check` reads `allow_model_coauthor = true` in a repository's private `.agents/leak-check.toml` as an explicit opt-in that lets a `Co-Authored-By:` trailer through; session trailers, session links and "Generated with" footers stay hits, and with the key absent every attribution is a hit as before.
 - engineering: `gate` plans a branch the way a hand-written scoped gate does, each part a project setting: `[gate] changes =
   "branch"` (merge base against the working tree and untracked files), `owners` (files outside any package that a package's
   tests load), `when` with `!glob` and `re:` entries and `when_lines` over changed lines (also on `wsl_steps`, so the Linux

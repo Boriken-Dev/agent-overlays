@@ -76,6 +76,16 @@ infrastructure rules and attribution trailers cannot be exempted. Exempted
 hits, in files and in commit messages, leave the verdict and are still
 counted, one `EXEMPT <file>: N <class>` line per file.
 
+One attribution policy is a separate, explicit opt-in in the same file:
+
+```toml
+allow_model_coauthor = true
+```
+
+A `Co-Authored-By:` trailer is then not a hit unless its own line carries the word
+"session". A `*-Session:` trailer, a session link and a "Generated with" footer are
+hits whatever the option says. Absent or `false`, every attribution is a hit.
+
 ### A repository that implements the public `.agents` convention
 
 Some repositories read or describe an agent's project folder (`.agents/skills`, `.agents/AGENTS.md`,

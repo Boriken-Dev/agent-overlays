@@ -24,6 +24,12 @@ A repository that implements the public agent-folder convention (reads `.agents/
 The report prints `ALLOWED <n> by entry <k>` and warns `STALE` for a phrase that matched nothing. Full rules:
 `kb/LEAKS.md`.
 
+## Co-author trailers, opt-in
+
+Every attribution is a hit by default. A repository's private `.agents/leak-check.toml` may set
+`allow_model_coauthor = true` to let a `Co-Authored-By:` trailer through; session trailers, session links and
+"Generated with" footers stay hits. Nothing else turns it on. `kb/LEAKS.md` has the rule.
+
 ## History scan
 
 `leak-check-history` (`skills/leak-check/leak_check_history.py`) scans the whole history of every repository under a directory, not the
