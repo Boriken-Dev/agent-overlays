@@ -440,6 +440,6 @@ def test_merge_needs_main_checked_out(repo, tmp_path, guard):
 def test_worktree_is_given_with_forward_slashes_so_a_shell_script_keeps_it():
     from pathlib import PureWindowsPath
 
-    where = PureWindowsPath(r"C:\Users\someone\wt")
-    assert _gate.argv_of(["sh", "-c", "tool '{worktree}'"], where) == ["sh", "-c", "tool 'C:/Users/someone/wt'"]
-    assert _gate.argv_of("tool {worktree}/a", where) == ["tool", "C:/Users/someone/wt/a"]
+    where = PureWindowsPath(r"D:\work\wt")
+    assert _gate.argv_of(["sh", "-c", "tool '{worktree}'"], where) == ["sh", "-c", "tool 'D:/work/wt'"]
+    assert _gate.argv_of("tool {worktree}/a", where) == ["tool", "D:/work/wt/a"]
