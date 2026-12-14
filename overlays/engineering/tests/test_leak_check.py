@@ -689,6 +689,65 @@ class StoreRefusal(Base):
         self.assertEqual(code, leak_check.EXIT_CANNOT_CHECK, out)
 
 
+class ModelCoauthorOption(Base):
+    COAUTHOR = "Co-Authored" + "-By: Some Model <noreply@example.invalid>"
+    SESSION = TRAILER + " abc123"
+    URL = "https://claude.ai/code/" + "session_abc123"
+
+    def crate_with(self, message: str, option: str = "") -> Path:
+        self.root = Path(tempfile.mkdtemp(dir=self._tmp.name))
+        crate = self.repo((".gitignore", NOTES + "\n"), ("src/lib.rs", "// clean\n"))
+        if option:
+            write(crate / NOTES / leak_check.EXEMPTIONS_NAME, option)
+        git(crate, "add", ".")
+        git(crate, "commit", "-qm", message)
+        return crate
+
+    def test_off_by_default_every_attribution_is_a_hit(self) -> None:
+        for what in (self.COAUTHOR, self.SESSION, self.URL):
+            with self.subTest(what=what):
+                code, out = self.scan(self.crate_with("feat: x\n\n" + what))
+                self.assertEqual(code, leak_check.EXIT_HITS, out)
+                self.assertIn("session trailer", out)
+
+    def test_set_false_is_the_same_as_off(self) -> None:
+        crate = self.crate_with("feat: x\n\n" + self.COAUTHOR,
+                                "allow_model_coauthor = false\n")
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+
+    def test_on_lets_a_co_author_trailer_through(self) -> None:
+        crate = self.crate_with("feat: x\n\n" + self.COAUTHOR,
+                                "allow_model_coauthor = true\n")
+        for flags in ((), ("--commits-only",)):
+            with self.subTest(flags=flags):
+                code, out = self.scan(crate, *flags)
+                self.assertEqual(code, leak_check.EXIT_OK, out)
+                self.assertIn("allow_model_coauthor", out)
+
+    def test_on_still_flags_a_session_trailer_and_a_session_url(self) -> None:
+        for what in (self.SESSION, self.URL):
+            with self.subTest(what=what):
+                crate = self.crate_with("feat: x\n\n" + what,
+                                        "allow_model_coauthor = true\n")
+                code, out = self.scan(crate)
+                self.assertEqual(code, leak_check.EXIT_HITS, out)
+
+    def test_on_flags_a_session_next_to_a_co_author(self) -> None:
+        for message in ("feat: x\n\n%s\n%s" % (self.COAUTHOR, self.SESSION),
+                        "feat: x\n\n%s\n%s" % (self.COAUTHOR, self.URL),
+                        "feat: x\n\n%s %s" % (self.COAUTHOR, self.URL)):
+            with self.subTest(message=message):
+                crate = self.crate_with(message, "allow_model_coauthor = true\n")
+                code, out = self.scan(crate)
+                self.assertEqual(code, leak_check.EXIT_HITS, out)
+
+    def test_a_value_that_is_not_a_boolean_is_a_usage_error(self) -> None:
+        crate = self.crate_with("feat: x", 'allow_model_coauthor = "yes"\n')
+        code, out = run(str(crate), "--plans", str(self.empty_plans()), stderr=True)
+        self.assertEqual(code, leak_check.EXIT_USAGE, out)
+
+
 class Exemptions(Base):
     def exempting(self, *classes: str, files: tuple = ()) -> Path:
         crate = self.repo((".gitignore", NOTES + "\n"), *files)

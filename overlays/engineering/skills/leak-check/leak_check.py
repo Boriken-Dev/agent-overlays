@@ -57,6 +57,17 @@ The classes are ``.agents path``, ``'Phase N'``, ``decision id``,
 ``plan basename`` and ``plan label``; any other name is exit 2. Exempted hits
 are still counted per file (``EXEMPT <file>: N <class>``).
 
+Opt-in: ``allow_model_coauthor``
+--------------------------------
+Every attribution is a hit unless the same file says otherwise::
+
+    allow_model_coauthor = true
+
+A ``Co-Authored-By:`` trailer is then not a hit, as long as its own line carries no session
+identifier (the word "session" anywhere on it). A ``*-Session:`` trailer, a session link and
+a "Generated with" footer stay hits, whatever the option says. The option is off when the
+key is absent or false, and nothing turns it on but this file.
+
 Strict mode: ``[agents_paths]``
 -------------------------------
 A ``[agents_paths]`` table in the same file turns on a stricter reading of the ``.agents`` hits::
@@ -243,6 +254,24 @@ TRAILER_RE = re.compile(
     r"|claude\.ai/code/session[_/][A-Za-z0-9]",
     re.MULTILINE | re.IGNORECASE,
 )
+
+# The co-author trailer alone, for the opt-in that lets one naming a model through.
+COAUTHOR_LINE_RE = re.compile(r"^[ \t]*Co-Authored-By[ \t]*:", re.IGNORECASE)
+
+
+def attribution_hit(body: str, allow_coauthor: bool = False) -> str | None:
+    """The first attribution in a commit message that counts, or None. With
+    `allow_coauthor` a co-author trailer does not count unless its own line
+    carries the word "session"; no other attribution is ever waived."""
+    for match in TRAILER_RE.finditer(body):
+        if allow_coauthor and COAUTHOR_LINE_RE.match(match.group(0)):
+            line_end = body.find("\n", match.end())
+            line = body[match.start():len(body) if line_end < 0 else line_end]
+            if "session" not in line.lower():
+                continue
+        return match.group(0)
+    return None
+
 
 # A basename with an underscore, a hyphen or a digit is distinctive enough that
 # a shipped file naming it is citing the plan. A single lowercase word is not.
@@ -546,23 +575,41 @@ def own_names_re(names: list[str]) -> re.Pattern | None:
                                for n in names))
 
 
-def load_exemptions(repo: Path) -> tuple[set[str], Path | None]:
-    """(exempt hit classes, the file they came from) from the repository's
-    private `.agents/leak-check.toml`, at the target or its git top level."""
+def _read_exemptions_file(repo: Path) -> tuple[dict, Path | None]:
+    """(the parsed private `.agents/leak-check.toml`, its path) at the target
+    or its git top level; ({}, None) when there is none."""
     candidates = [repo / ".agents" / EXEMPTIONS_NAME]
     top = git_toplevel(repo)
     if top is not None and top != repo:
         candidates.append(top / ".agents" / EXEMPTIONS_NAME)
     path = next((c for c in candidates if c.is_file()), None)
     if path is None:
-        return set(), None
+        return {}, None
     if _toml is None:
         raise UsageError("%s cannot be read: no TOML parser (Python below 3.11 "
                          "needs tomli)" % path)
     try:
-        data = _toml.loads(path.read_text(encoding="utf-8"))
+        return _toml.loads(path.read_text(encoding="utf-8")), path
     except (ValueError, OSError) as exc:
         raise UsageError("%s could not be read (%s)" % (path, exc)) from None
+
+
+def load_allow_model_coauthor(repo: Path) -> bool:
+    """Whether the repository's private `.agents/leak-check.toml` sets
+    `allow_model_coauthor = true`. Off unless that key is exactly true."""
+    data, path = _read_exemptions_file(repo)
+    value = data.get("allow_model_coauthor", False)
+    if not isinstance(value, bool):
+        raise UsageError("%s: `allow_model_coauthor` must be true or false" % path)
+    return value
+
+
+def load_exemptions(repo: Path) -> tuple[set[str], Path | None]:
+    """(exempt hit classes, the file they came from) from the repository's
+    private `.agents/leak-check.toml`, at the target or its git top level."""
+    data, path = _read_exemptions_file(repo)
+    if path is None:
+        return set(), None
     raw = data.get("exempt", [])
     if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
         raise UsageError("%s: `exempt` must be a list of hit class names" % path)
@@ -846,8 +893,8 @@ def unpushed_commits(repo: Path) -> set[str]:
     return set(out.stdout.decode("ascii", "replace").split())
 
 
-def scan_commits(repo: Path, plan_re=None, full: bool = False
-                 ) -> tuple[list[tuple[str, str, str]], int, int]:
+def scan_commits(repo: Path, plan_re=None, full: bool = False,
+                 allow_coauthor: bool = False) -> tuple[list[tuple[str, str, str]], int, int]:
     """Commit messages: every one for attribution trailers, and the unpushed
     ones (every one with ``full``) for the tree's private-note patterns too --
     a pushed message can only be fixed by rewriting history.
@@ -866,9 +913,9 @@ def scan_commits(repo: Path, plan_re=None, full: bool = False
         examined += 1
         sha, _, body = record.partition("\x02")
         sha = sha.strip()
-        match = TRAILER_RE.search(body)
-        if match:
-            hits.append((sha[:12], "session trailer", match.group(0)))
+        attribution = attribution_hit(body, allow_coauthor)
+        if attribution:
+            hits.append((sha[:12], "session trailer", attribution))
         if unpushed is not None and sha not in unpushed:
             continue
         checked += 1
@@ -1031,9 +1078,13 @@ class LeakCheck(LoggingArgs, Cmd):
             return EXIT_CANNOT_CHECK
         try:
             self._exempt, self._exempt_path = load_exemptions(repo)
+            self._allow_coauthor = load_allow_model_coauthor(repo)
         except UsageError as exc:
             print("exempt:   UNUSABLE -- %s" % exc, file=sys.stderr)
             return EXIT_USAGE
+        if self._allow_coauthor:
+            print("coauthor: Co-Authored-By trailers allowed (allow_model_coauthor); "
+                  "session identifiers and links still count")
         if self._exempt_path is not None:
             print("exempt:   %s (from %s)"
                   % (", ".join(c for c in EXEMPTABLE if c in self._exempt) or "nothing",
@@ -1106,7 +1157,7 @@ class LeakCheck(LoggingArgs, Cmd):
         commits = checked = 0
         if is_git_worktree(repo):
             commit_hits, commits, checked = scan_commits(
-                repo, alternation(distinctive), self.full)
+                repo, alternation(distinctive), self.full, self._allow_coauthor)
         hits, commit_hits, exempted = split_exempt(hits, commit_hits, self._exempt)
 
         print("files:    %d listed, %d read, %d skipped (binary or unreadable)"
@@ -1254,7 +1305,8 @@ class LeakCheck(LoggingArgs, Cmd):
             print("\nCANNOT CHECK: not a git repository, so there are no commit "
                   "messages to scan: %s" % repo)
             return EXIT_CANNOT_CHECK
-        hits, commits, checked = scan_commits(repo, plan_re, self.full)
+        hits, commits, checked = scan_commits(repo, plan_re, self.full,
+                                              self._allow_coauthor)
         _, hits, exempted = split_exempt([], hits, self._exempt)
         print("mode:     commit messages only (tree scan SKIPPED)")
         print(self._commits_line(commits, checked))
