@@ -1632,3 +1632,98 @@ def test_the_offline_config_goes_after_cargo_and_its_toolchain_selector(build):
     assert build.with_cargo_config(["cargo"], config) == ["cargo", "--config", str(config)]
     assert build.with_cargo_config(["flutter", "build"], config) == ["flutter", "build"]
     assert build.with_cargo_config(["cargo-public-api", "x"], config) == ["cargo-public-api", "x"]
+
+
+# --- completeness of a vendored package ------------------------------------------------------------------------------
+
+DOC_SOURCE = b'#![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/guide.md"))]\npub fn f() {}\n'
+
+
+def doc_crate_files() -> dict[str, bytes]:
+    return {
+        "Cargo.toml": b'[package]\nname = "dep"\n',
+        "src/lib.rs": DOC_SOURCE,
+        "docs/guide.md": b"# guide\n",
+        "docs/unrelated.md": b"x\n",
+        "tests/t.rs": b"",
+    }
+
+
+def test_a_file_a_source_names_in_any_form_is_carried_and_the_rest_of_a_dropped_directory_is_not(build, tmp_path):
+    target = tmp_path / "dep-1.0.0"
+    build.write_package(target, doc_crate_files(), None)
+    names = {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()}
+    assert names == {"Cargo.toml", "src/lib.rs", "docs/guide.md", build.CHECKSUM}
+    sums = json.loads((target / build.CHECKSUM).read_text())
+    assert sums["dropped"] == ["docs/unrelated.md", "tests/t.rs"]
+
+
+def test_a_macro_argument_or_a_build_script_path_names_a_file_too(build, tmp_path):
+    files = {
+        "Cargo.toml": b'[package]\nname = "dep"\n',
+        "src/lib.rs": b'doc_file!("../docs/a.md");\n',
+        "build.rs": b'fn main() { let _ = std::fs::read_to_string("docs/b.md"); }\n',
+        "docs/a.md": b"a\n",
+        "docs/b.md": b"b\n",
+        "docs/c.md": b"c\n",
+    }
+    target = tmp_path / "dep-1.0.0"
+    build.write_package(target, files, None)
+    names = {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()}
+    assert {"docs/a.md", "docs/b.md"} <= names and "docs/c.md" not in names
+
+
+@pytest.fixture
+def doc_registry(build, tmp_path, monkeypatch):
+    body = crate_archive("dep-1.2.3", doc_crate_files())
+    checksum = build.sha256(body)
+    fetched = []
+    monkeypatch.setattr(build, "fetch", lambda url: fetched.append(url) or body)
+    root = init_repo(tmp_path / "main")
+    (root / "Cargo.lock").write_text(LOCK.replace("a" * 64, checksum).split('[[package]]\nname = "lib"')[0], encoding="utf-8")
+    ctx_for(build, root)
+    commit_all(root)
+    deps = tmp_path / "main-deps"
+    deps.mkdir()
+    return root, deps, fetched
+
+
+def edit_sums(folder: Path, build, change) -> None:
+    sums = json.loads((folder / build.CHECKSUM).read_text())
+    change(sums)
+    (folder / build.CHECKSUM).write_text(json.dumps(sums, separators=(",", ":")), encoding="utf-8")
+
+
+def test_sync_carries_the_included_file_and_check_names_one_a_source_names_that_was_left_out(build, doc_registry, capsys):
+    root, deps, fetched = doc_registry
+    assert build.main(["--root", str(root), "deps", "sync", "--deps", str(deps)]) == 0
+    folder = deps / "crates" / "dep-1.2.3"
+    assert (folder / "docs" / "guide.md").is_file() and not (folder / "docs" / "unrelated.md").exists()
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 0
+    # A folder an earlier tool wrote: the file is neither carried nor listed, and the list of what was left out is absent.
+    (folder / "docs" / "guide.md").unlink()
+    edit_sums(folder, build, lambda sums: (sums["files"].pop("docs/guide.md"), sums.pop("dropped")))
+    capsys.readouterr()
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 0
+    assert "do not record the files they left out" in capsys.readouterr().out
+    assert build.main(["--root", str(root), "deps", "sync", "--deps", str(deps)]) == 0
+    assert (folder / "docs" / "guide.md").is_file() and len(fetched) == 2
+    # The list says it was left out although the source names it.
+    (folder / "docs" / "guide.md").unlink()
+    edit_sums(folder, build, lambda sums: (sums["files"].pop("docs/guide.md"), sums["dropped"].append("docs/guide.md")))
+    capsys.readouterr()
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 1
+    assert "docs/guide.md: left out, but a source names it; run sync" in capsys.readouterr().err
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps), "--quick"]) == 0, "the quick check reads no file"
+    assert build.main(["--root", str(root), "deps", "sync", "--deps", str(deps)]) == 0
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 0 and len(fetched) == 3
+    assert build.main(["--root", str(root), "deps", "sync", "--deps", str(deps)]) == 0 and len(fetched) == 3, "a settled package is not fetched again"
+
+
+def test_check_names_a_dropped_file_the_rules_now_keep(build, doc_registry, capsys):
+    root, deps, _ = doc_registry
+    assert build.main(["--root", str(root), "deps", "sync", "--deps", str(deps)]) == 0
+    folder = deps / "crates" / "dep-1.2.3"
+    edit_sums(folder, build, lambda sums: sums["dropped"].append("src/extra.rs"))
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 1
+    assert "src/extra.rs: left out, but the rules now keep it" in capsys.readouterr().err
