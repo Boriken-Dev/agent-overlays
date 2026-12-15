@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tomllib
 from pathlib import Path
@@ -1581,3 +1582,53 @@ def test_checkout_env_names_are_read_in_order_before_build_deps(build, tmp_path,
     assert found("--deps", str(tmp_path / "flag")) == (tmp_path / "flag").resolve(), "--deps wins over all"
     monkeypatch.setenv("DEPS_A", "")
     assert found() == (tmp_path / "b").resolve(), "an empty variable is not set"
+
+
+# --- offline run and an ancestor cargo configuration --------------------------------------------------------------
+
+
+def test_offline_run_outranks_a_cargo_config_in_an_ancestor_directory(build, tmp_path, monkeypatch):
+    # An ancestor's .cargo/config.toml (the user's own, for a repository under their home) names another
+    # source for crates.io; the offline config goes on cargo's command line, which that file cannot outrank.
+    home = tmp_path / "home"
+    root = home / "repo"
+    ctx_for(build, root)
+    (home / ".cargo").mkdir(parents=True)
+    (home / ".cargo" / "config.toml").write_text(
+        '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\ndirectory = "' + (tmp_path / "wrong").as_posix() + '"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "wrong").mkdir()
+    (root / "src").mkdir()
+    (root / "src" / "lib.rs").write_text("", encoding="utf-8")
+    (root / "Cargo.toml").write_text(
+        '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\ndep = "1.2.3"\n', encoding="utf-8"
+    )
+    (root / "Cargo.lock").write_text(
+        'version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = ["dep"]\n\n'
+        '[[package]]\nname = "dep"\nversion = "1.2.3"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        f'checksum = "{"a" * 64}"\n',
+        encoding="utf-8",
+    )
+    deps = tmp_path / "deps"
+    vendored(
+        build, deps / "crates", "dep-1.2.3", "a" * 64,
+        head='[package]\nname = "dep"\nversion = "1.2.3"\nedition = "2021"', extra={"src/lib.rs": b""},
+    )
+    monkeypatch.chdir(root)
+    monkeypatch.delenv("CARGO_HOME", raising=False)
+    argv = ["--root", str(root), "offline", "run", "--deps", str(deps), "--out", str(tmp_path / "out"), "--"]
+    metadata = ["cargo", "metadata", "--format-version", "1", "--manifest-path", str(root / "Cargo.toml")]
+    assert build.main([*argv, *metadata]) == 0
+    # The same command through a toolchain selector, and a program that is not cargo, keep their arguments.
+    assert build.main([*argv, "cargo", "+stable", *metadata[1:]]) == 0
+    assert build.main([*argv, sys.executable, "-c", "import sys; sys.exit(len(sys.argv))", "--a"]) == 2
+
+
+def test_the_offline_config_goes_after_cargo_and_its_toolchain_selector(build):
+    config = Path("/h/config.toml")
+    assert build.with_cargo_config(["cargo", "build"], config) == ["cargo", "--config", str(config), "build"]
+    assert build.with_cargo_config(["C:/x/cargo.exe", "+1.89", "test"], config)[:4] == ["C:/x/cargo.exe", "+1.89", "--config", str(config)]
+    assert build.with_cargo_config(["cargo"], config) == ["cargo", "--config", str(config)]
+    assert build.with_cargo_config(["flutter", "build"], config) == ["flutter", "build"]
+    assert build.with_cargo_config(["cargo-public-api", "x"], config) == ["cargo-public-api", "x"]

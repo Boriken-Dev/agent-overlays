@@ -3056,6 +3056,18 @@ def offline_env_command(ctx: Ctx, args: argparse.Namespace) -> int:
     return 0
 
 
+def with_cargo_config(command: list[str], config: Path) -> list[str]:
+    """A cargo command with CONFIG on its command line, which outranks every configuration file.
+
+    CARGO_HOME alone ranks below the `.cargo/config.toml` of each directory above the working directory,
+    such as the user's own, whose source replacement would then win. Other programs are returned as they are.
+    """
+    if Path(command[0]).stem.lower() != "cargo":
+        return command
+    at = 2 if len(command) > 1 and command[1].startswith("+") else 1
+    return [*command[:at], "--config", str(config), *command[at:]]
+
+
 def offline_run_command(ctx: Ctx, args: argparse.Namespace) -> int:
     command = list(args.cmd)
     if command[:1] == ["--"]:
@@ -3071,6 +3083,8 @@ def offline_run_command(ctx: Ctx, args: argparse.Namespace) -> int:
             env.pop(key, None)
         else:
             env[key] = value
+    if plan["cargo_home"]:
+        command = with_cargo_config(command, Path(plan["cargo_home"]) / "config.toml")
     program = shutil.which(command[0], path=env.get("PATH")) or command[0]
     try:
         return subprocess.run([program, *command[1:]], env=env).returncode

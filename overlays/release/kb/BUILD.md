@@ -126,7 +126,10 @@ A section the configuration leaves out is off.
   Google's storage fails; empty: not set). `[offline.env]` adds variables after those, and an empty value removes one.
   `offline run [plan flags] -- COMMAND ...` runs the plan, then the command in the current directory under those
   variables, and exits with its code; when offline is not possible it prints why, runs nothing and exits 1. Both take the
-  plan's flags (`--deps`, `--vendor`, `--cargo-lock`, `--pubspec-lock`, `--pub-cache`, `--out`). A repository that wants
+  plan's flags (`--deps`, `--vendor`, `--cargo-lock`, `--pubspec-lock`, `--pub-cache`, `--out`). A command that is `cargo`
+  (optionally `cargo +TOOLCHAIN`) also gets `--config CARGO_HOME/config.toml`, which outranks the `.cargo/config.toml` of an
+  ancestor directory (such as `~/.cargo/config.toml` for a repository under the home); a program that runs cargo itself
+  (`flutter`, a script) is left to the `CARGO_HOME` variable alone. A repository that wants
   the network does not call `offline run`; there is no flag to turn it off.
 - `flutter junctions` recreates the Windows plugin links `flutter build windows` needs, as directory junctions that need no
   Developer Mode; `flutter precache-check` compares a Flutter checkout's version, engine stamp and Dart with the SDK lock rows
