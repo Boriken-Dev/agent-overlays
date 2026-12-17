@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- release: `build.py` mirrors the pinned Flutter engine's release on the deps branch (`[deps.engine]`, `folder` and `include`): `deps sync` writes `engine/REVISION/` with the release's `MANIFEST.txt` and assets, each verified by its hash, `deps check` holds the branch to it, and `sdk install --deps` precaches from it with no network request.
+- release: `build.py` keeps the files below a directory a Rust source names the front of (`include_str!(concat!("../doc/", $name, ".md"))`), with their `.cargo-checksum.json` entries, so a proc macro that includes its documentation builds from the vendored crate; `deps check` names a mirror that left them out and `deps sync` rewrites it.
+
 - engineering: `leak-check` reads `allow_model_coauthor = true` in a repository's private `.agents/leak-check.toml` as an explicit opt-in that lets a `Co-Authored-By:` trailer through; session trailers, session links and "Generated with" footers stay hits, and with the key absent every attribution is a hit as before.
 - engineering: `gate` plans a branch the way a hand-written scoped gate does, each part a project setting: `[gate] changes =
   "branch"` (merge base against the working tree and untracked files), `owners` (files outside any package that a package's

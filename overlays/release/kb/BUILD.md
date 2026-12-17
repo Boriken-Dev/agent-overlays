@@ -119,6 +119,18 @@ A section the configuration leaves out is off.
   hosted or git package the lock names that the branch lacks.
 - `[deps.cdn] index = "app/tool/cdn_files.json"` (`{"files": [{"host", "path", "sha256"}]}`) fills `cdn/HOST/PATH`, each file
   verified against its hash; `hosts` limits the index to some hosts.
+- `[deps.engine] folder = "engine"` puts the pinned engine's release on the deps branch (off while `folder` is empty):
+  `deps sync` reads the release `[flutter] engine_release` names for the `engine_item` row's revision and writes
+  `engine/REVISION/` with a `MANIFEST.txt` and each asset under its asset name, every file checked against the manifest's size
+  and SHA-256 before it is kept (a file already there with its hash is not fetched again). The release is the artifact set
+  `flutter precache` asks for (the Dart SDKs, each platform's artifacts and embedder, `sky_engine`, the web SDK, the material
+  fonts, the Gradle wrapper); `include` (globs over the manifest paths, empty: all) carries only some, and the branch's
+  `MANIFEST.txt` then lists only those. One engine at a time: another revision's folder is removed. The assets are archives, so
+  `[deps] allow` must let them through (`engine/*:zip`, `engine/*:gzip`), or the sync refuses them naming the entry to add.
+  `deps check` (also `--ref`) fails on the manifest missing for the pinned revision, a listed file missing (`--quick`) or not
+  its hash, and a file the manifest does not list; `manifest.json` records `engine`. `sdk install --deps DIR` then reads
+  `DIR/engine/REVISION/` instead of the release, with no network request (a file that is not its manifest's refuses the
+  install); a deps checkout without the folder, or none, says so and reads the release as before.
 - `offline plan [--json]` checks the deps checkout against `pubspec.lock` and `Cargo.lock`, seeds a pub cache below
   `target/offline-pub-cache` (git packages the branch only records come from the user's pub cache, which is only read) and
   writes the cargo home, or prints why a build must go online. For a git package of `git = "checkout"` it writes what pub
