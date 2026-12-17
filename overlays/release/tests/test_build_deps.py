@@ -1727,3 +1727,90 @@ def test_check_names_a_dropped_file_the_rules_now_keep(build, doc_registry, caps
     edit_sums(folder, build, lambda sums: sums["dropped"].append("src/extra.rs"))
     assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 1
     assert "src/extra.rs: left out, but the rules now keep it" in capsys.readouterr().err
+
+
+# --- a path a source finishes at compile time ---------------------------------------------------------------
+
+# What derive_more-impl does: the front of a path in a literal, the name of the file from a macro argument.
+PREFIX_SOURCE = b'macro_rules! doc { ($n:literal) => { include_str!(concat!("../doc/", $n, ".md")) }; }\npub const D: &str = doc!("display");\n'
+
+
+def prefix_crate_files() -> dict[str, bytes]:
+    return {
+        "Cargo.toml": b'[package]\nname = "dep"\nversion = "1.2.3"\n',
+        "src/lib.rs": PREFIX_SOURCE,
+        "doc/display.md": b"# display\n",
+        "doc/from.md": b"# from\n",
+        "tests/t.rs": b"",
+        "docs/other.md": b"x\n",
+    }
+
+
+def test_a_directory_a_source_names_the_front_of_is_carried_with_its_files(build, tmp_path):
+    target = tmp_path / "dep-1.2.3"
+    build.write_package(target, prefix_crate_files(), None)
+    names = {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()}
+    assert {"doc/display.md", "doc/from.md"} <= names and "docs/other.md" not in names and "tests/t.rs" not in names
+    sums = json.loads((target / build.CHECKSUM).read_text())
+    assert set(sums["files"]) == names - {build.CHECKSUM}
+    assert sums["dropped"] == ["docs/other.md", "tests/t.rs"]
+    for rel, digest in sums["files"].items():
+        assert build.sha256((target / rel).read_bytes()) == digest
+
+
+def test_a_name_with_no_slash_at_its_end_does_not_keep_a_directory(build):
+    kept = build.include_closure({"Cargo.toml": b"", "src/lib.rs": b'const A: &str = "../doc";\n', "doc/x.md": b"x"})
+    assert "doc/x.md" not in kept
+
+
+def test_check_names_a_file_below_a_directory_a_source_names_that_was_left_out(build, tmp_path, monkeypatch, capsys):
+    body = crate_archive("dep-1.2.3", prefix_crate_files())
+    monkeypatch.setattr(build, "fetch", lambda url: body)
+    root = init_repo(tmp_path / "main")
+    (root / "Cargo.lock").write_text(
+        LOCK.replace("a" * 64, build.sha256(body)).split('[[package]]\nname = "lib"')[0], encoding="utf-8"
+    )
+    ctx_for(build, root)
+    commit_all(root)
+    deps = tmp_path / "main-deps"
+    deps.mkdir()
+    assert build.main(["--root", str(root), "deps", "sync", "--deps", str(deps)]) == 0
+    folder = deps / "crates" / "dep-1.2.3"
+    # A mirror an earlier tool wrote, which left the directory out.
+    for name in ("display", "from"):
+        (folder / "doc" / f"{name}.md").unlink()
+    edit_sums(folder, build, lambda sums: ([sums["files"].pop(f"doc/{n}.md") for n in ("display", "from")], sums["dropped"].extend(["doc/display.md", "doc/from.md"])))
+    capsys.readouterr()
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 1
+    assert "doc/display.md: left out, but a source names it; run sync" in capsys.readouterr().err
+    assert build.main(["--root", str(root), "deps", "sync", "--deps", str(deps)]) == 0
+    assert (folder / "doc" / "display.md").is_file()
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 0
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="needs cargo")
+def test_a_clean_offline_build_reads_a_file_a_macro_includes_from_a_fresh_mirror(build, tmp_path, monkeypatch):
+    body = crate_archive("dep-1.2.3", prefix_crate_files())
+    monkeypatch.setattr(build, "fetch", lambda url: body)
+    root = init_repo(tmp_path / "app")
+    (root / "Cargo.toml").write_text(
+        '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ndep = "=1.2.3"\n', encoding="utf-8"
+    )
+    (root / "src").mkdir()
+    (root / "src" / "main.rs").write_text('fn main() { assert_eq!(dep::D, "# display\n"); }\n', encoding="utf-8")
+    (root / "Cargo.lock").write_text(
+        f'version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n "dep",\n]\n\n'
+        f'[[package]]\nname = "dep"\nversion = "1.2.3"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        f'checksum = "{build.sha256(body)}"\n',
+        encoding="utf-8",
+    )
+    ctx_for(build, root)
+    commit_all(root)
+    deps = tmp_path / "fresh-mirror"
+    deps.mkdir()
+    assert build.main(["--root", str(root), "deps", "sync", "--deps", str(deps)]) == 0
+    info = build.use_crates(build.Ctx(root), deps, build.read_lock(root / "Cargo.lock"), root / "Cargo.lock", tmp_path / "out")
+    env = {**os.environ, "CARGO_HOME": info["cargo_home"], "CARGO_TARGET_DIR": str(tmp_path / "target"), "CARGO_BUILD_JOBS": "4"}
+    command = build.with_cargo_config(["cargo", "run", "--locked", "--offline", "--quiet"], Path(info["config"]))
+    done = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr

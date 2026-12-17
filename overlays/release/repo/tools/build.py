@@ -760,7 +760,7 @@ def package_problems(
     for path in sums.get("dropped", []):
         if keeps(path):
             found.append(f"{where}/{path}: left out, but the rules now keep it; run sync")
-        elif path in named:
+        elif names_path(named, path):
             found.append(f"{where}/{path}: left out, but a source names it; run sync")
     listed = sums.get("files", {})
     have = {p: d for p, d in tree.dirs[name].items() if p != CHECKSUM}
@@ -1131,7 +1131,9 @@ def package_patch(crate: str) -> Callable[[str, dict[str, bytes], dict[str, byte
 
 def source_references(path: str, data: bytes) -> set[str]:
     """The package paths a Rust source (PATH below the package) may name: each path-like string literal, taken
-    relative to the source's directory (`include_str!("../docs/x.md")`) and to the package (`concat!(env!("CARGO_MANIFEST_DIR"), "/docs/x.md")`)."""
+    relative to the source's directory (`include_str!("../docs/x.md")`) and to the package (`concat!(env!("CARGO_MANIFEST_DIR"), "/docs/x.md")`).
+    A literal ending in `/` is the front of a path the source finishes at compile time (`concat!("../doc/", $name, ".md")`):
+    it is returned with its `/`, and stands for every file below that directory."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -1143,8 +1145,13 @@ def source_references(path: str, data: bytes) -> set[str]:
             continue
         for target in (posixpath.normpath(posixpath.join(base, literal)), posixpath.normpath(literal.lstrip("/"))):
             if target and not target.startswith(("/", "..")) and target != ".":
-                found.add(target)
+                found.add(target + "/" if literal.endswith("/") else target)
     return found
+
+
+def names_path(named: set[str], path: str) -> bool:
+    """Whether a reference from `source_references` covers PATH: it is the path, or a directory above it."""
+    return path in named or any(n.endswith("/") and path.startswith(n) for n in named)
 
 
 def include_closure(files: dict[str, bytes]) -> dict[str, bytes]:
@@ -1153,8 +1160,12 @@ def include_closure(files: dict[str, bytes]) -> dict[str, bytes]:
     pending = [p for p in kept if p.endswith(".rs")]
     while pending:
         path = pending.pop()
-        for target in source_references(path, kept[path]):
-            if target in files and target not in kept:
+        named = source_references(path, kept[path])
+        found = [t for t in named if t in files]
+        for front in (n for n in named if n.endswith("/")):
+            found += [t for t in files if t.startswith(front)]
+        for target in found:
+            if target not in kept:
                 kept[target] = files[target]
                 if target.endswith(".rs"):
                     pending.append(target)
