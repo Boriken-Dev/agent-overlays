@@ -16,6 +16,7 @@ configuration leaves out is off. Standard library only, Python 3.11.0 or later.
     build.py release ...          release binaries, a universal macOS binary, container images
     build.py container ...        build or test in a container from the deps branch, with .env overrides
     build.py flutter ...          plugin junctions and the pinned Flutter checkout
+    build.py oci pull ...         files of a container image from any registry, as podman and docker pull them
 
 Exit codes: 0 ok, 1 problems (one line each on stderr, prefixed `build.py:`), 2 usage.
 """
@@ -23,6 +24,7 @@ Exit codes: 0 ok, 1 problems (one line each on stderr, prefixed `build.py:`), 2 
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
 import contextlib
 import fnmatch
@@ -2386,7 +2388,10 @@ SCHEMA["flutter"] = Key(
         "dart_item": Key("str", "app dart", "The lock row naming the Dart version."),
         "commit_items": Key("strs", [], "Lock rows (`GROUP NAME`) whose VERSION `precache-check` accepts as the checkout's commit (the mirror's and the upstream commit it mirrors). Empty: the commit is not checked."),
         "sdk_item": Key("str", "", "The git row (`GROUP NAME`) that is the Flutter SDK: `sdk install` checks it out on `branch` with its tags and precaches it."),
-        "engine_release": Key("str", "", "Where `sdk install` precaches from: the URL of the directory holding MANIFEST.txt and the assets of the engine's release, `{engine}` being the engine_item row's version (for example https://github.com/OWNER/flutter/releases/download/engine-{engine}). Empty: no precache; nothing falls back to Google's storage."),
+        "engine_image": Key("str", "", "Where `sdk install` takes the engine's cache from: an image reference (`REGISTRY/NAME:TAG` or `@sha256:...`, any registry that speaks the OCI distribution protocol) whose file system holds a precached Flutter SDK. Its `engine_image_path` is pulled (`oci pull`) into the checkout's bin/cache; nothing is fetched from Flutter's storage."),
+        "engine_image_path": Key("str", "bin/cache", "The folder of the image that holds the Flutter SDK's cache, as a path in the image (for example opt/flutter/bin/cache)."),
+        "engine_image_platform": Key("str", "", "OS/ARCH of the image to take from an index; empty: linux and this machine's architecture."),
+        "engine_release": Key("str", "", "Only when `engine_image` is empty: the URL of a plain directory holding MANIFEST.txt and the assets of the engine's release, `{engine}` being the engine_item row's version, which is fetched over HTTP instead. Empty: no precache; nothing falls back to Google's storage. Not the usual way: prefer `engine_image`, which names no host's API."),
         "precache": Key("strs", ["web"], "The platforms `sdk install` precaches (`flutter precache --P`) and holds the checkout to: web, windows, linux, macos."),
         "branch": Key("str", "main", "The branch the SDK's clone is checked out on (Flutter names its channel from it)."),
         "tools_lock": Key("str", "", "A pubspec.lock for the SDK's `packages/flutter_tools` (Flutter commits none), relative to the repository: `sdk install` copies it there and builds the tool from exactly its packages, read from the deps branch. Empty: pub resolves offline from the machine's pub cache."),
@@ -3947,6 +3952,409 @@ def serve_tree(tree: Path) -> Iterator[tuple[int, list[str]]]:
         thread.join(30)
 
 
+# --- oci: pull an image's files from any registry the way podman and docker do ------------------------------------
+
+OCI_MANIFEST_TYPES = (
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+)
+OCI_INDEX_TYPES = {OCI_MANIFEST_TYPES[0], OCI_MANIFEST_TYPES[1]}
+OCI_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+# What a registry that is not given a name on the command line is asked for, as docker does.
+OCI_DEFAULT_REGISTRY = "docker.io"
+OCI_DOCKER_HUB_HOST = "registry-1.docker.io"
+OCI_LOOPBACK = re.compile(r"^(localhost|127(\.\d+){3}|\[::1\])(:\d+)?$")
+OCI_BLOCK = 1 << 20
+
+
+class OciRef(NamedTuple):
+    """An image reference: the registry's host (with a port if any), the repository name, a tag or a digest."""
+
+    registry: str
+    name: str
+    tag: str
+    digest: str
+
+    @property
+    def reference(self) -> str:
+        return self.digest or self.tag
+
+
+def parse_oci_reference(text: str) -> OciRef:
+    """`[REGISTRY/]NAME[:TAG][@sha256:DIGEST]`, read as docker reads it: the first part names a registry when it holds a
+    dot or a colon or is `localhost`; a name with no registry is Docker Hub's, and a Hub name with no slash is `library/NAME`."""
+    original = text
+    text = text.removeprefix("docker://")
+    digest = ""
+    if "@" in text:
+        text, _, digest = text.partition("@")
+        if not OCI_DIGEST.match(digest):
+            raise Problem(f"{original}: the digest must be sha256: and 64 hex digits")
+    first, slash, rest = text.partition("/")
+    if slash and ("." in first or ":" in first or first == "localhost"):
+        registry, path = first, rest
+    else:
+        registry, path = OCI_DEFAULT_REGISTRY, text
+    tag = ""
+    last = path.rsplit("/", 1)[-1]
+    if ":" in last:
+        path, _, tag = path.rpartition(":")
+        if not tag:
+            raise Problem(f"{original}: the tag after : is empty")
+    if not path or path.startswith("/") or path.endswith("/") or "//" in path or ".." in path.split("/"):
+        raise Problem(f"{original}: not an image reference")
+    if registry in (OCI_DEFAULT_REGISTRY, "index.docker.io"):
+        registry = OCI_DOCKER_HUB_HOST
+        if "/" not in path:
+            path = f"library/{path}"
+    if not re.fullmatch(r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*", path):
+        raise Problem(f"{original}: {path!r} is not a repository name (lower case letters, digits, . _ - and /)")
+    if tag and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", tag):
+        raise Problem(f"{original}: {tag!r} is not a tag")
+    return OciRef(registry, path, tag or ("" if digest else "latest"), digest)
+
+
+def oci_host_platform() -> str:
+    """The OS/ARCH of images this machine runs: Linux images for the machine's architecture, as docker pulls for a Linux VM."""
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64", "armv7l": "arm", "i386": "386", "i686": "386"}
+    return f"linux/{arch.get(platform.machine().lower(), platform.machine().lower())}"
+
+
+OCI_USER_ENV, OCI_PASSWORD_ENV = "BUILD_OCI_USER", "BUILD_OCI_PASSWORD"
+
+
+def oci_auth_files() -> list[Path]:
+    """The files docker and podman keep logins in, first the one an environment variable names."""
+    home = Path.home()
+    files = [Path(os.environ["REGISTRY_AUTH_FILE"])] if os.environ.get("REGISTRY_AUTH_FILE") else []
+    if os.environ.get("XDG_RUNTIME_DIR"):
+        files.append(Path(os.environ["XDG_RUNTIME_DIR"]) / "containers" / "auth.json")
+    files.append(home / ".config" / "containers" / "auth.json")
+    files.append(Path(os.environ.get("DOCKER_CONFIG") or home / ".docker") / "config.json")
+    return files
+
+
+def oci_credentials(registry: str) -> tuple[str, str] | None:
+    """(user, password) for a registry: BUILD_OCI_USER and BUILD_OCI_PASSWORD, else its entry in the auth files of docker or podman
+    (`auths`, `auth` being base64 of `user:password`). Anonymous (None) when there is none. A credential helper is never run."""
+    if os.environ.get(OCI_USER_ENV) and os.environ.get(OCI_PASSWORD_ENV):
+        return os.environ[OCI_USER_ENV], os.environ[OCI_PASSWORD_ENV]
+    names = {registry}
+    if registry == OCI_DOCKER_HUB_HOST:
+        names |= {OCI_DEFAULT_REGISTRY, "index.docker.io", "registry.hub.docker.com"}
+    for path in oci_auth_files():
+        try:
+            auths = json.loads(path.read_text(encoding="utf-8")).get("auths", {})
+        except (OSError, ValueError, AttributeError):
+            continue
+        for key, entry in auths.items() if isinstance(auths, dict) else []:
+            host = urllib.parse.urlsplit(key if "//" in key else f"//{key}").netloc
+            if host not in names or not isinstance(entry, dict):
+                continue
+            try:
+                if entry.get("auth"):
+                    user, _, password = base64.b64decode(entry["auth"]).decode("utf-8").partition(":")
+                    return user, password
+                if entry.get("username") and entry.get("password"):
+                    return entry["username"], entry["password"]
+            except (ValueError, UnicodeDecodeError):
+                continue
+    return None
+
+
+class OciDropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    """A blob's redirect to a storage host is followed without the registry's token, which that host did not issue."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            new.headers.pop("Authorization", None)
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+class OciClient:
+    """One registry, read anonymously: a request refused with a Bearer challenge is repeated with the token the challenge names."""
+
+    def __init__(self, ref: OciRef, insecure: bool = False) -> None:
+        self.ref = ref
+        self.base = f"{'http' if insecure or OCI_LOOPBACK.match(ref.registry) else 'https'}://{ref.registry}"
+        self.auth = ""
+        self.opener = urllib.request.build_opener(OciDropAuthOnRedirect)
+
+    def _open(self, url: str, headers: dict[str, str]):
+        request = urllib.request.Request(url, headers={"User-Agent": NET["user_agent"], **headers})
+        failure: Exception | None = None
+        for _ in range(max(1, NET["retries"])):
+            try:
+                return self.opener.open(request, timeout=NET["timeout"])
+            except urllib.error.HTTPError as error:
+                if error.code < 500:
+                    return error
+                failure = error
+            except OSError as error:
+                failure = error
+        raise Problem(f"{url}: {failure}")
+
+    def _authorization(self, challenge: str) -> str:
+        """The Authorization header a challenge asks for: `Basic` from the credentials found for this registry, or `Bearer` with
+        the token its service gives (asked with those credentials when there are some, anonymously when not)."""
+        scheme = challenge.split(" ", 1)[0].lower()
+        found = oci_credentials(self.ref.registry)
+        basic = "Basic " + base64.b64encode(f"{found[0]}:{found[1]}".encode()).decode() if found else ""
+        if scheme == "basic":
+            if not basic:
+                raise Problem(f"{self.base} asks for a login and none was found: set {OCI_USER_ENV} and {OCI_PASSWORD_ENV}, or log in with docker or podman")
+            return basic
+        fields = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+        realm = fields.get("realm")
+        if scheme != "bearer" or not realm:
+            raise Problem(f"{self.base} asks for {scheme or 'something'} authentication, which is not supported (Basic and Bearer are)")
+        query = {k: v for k, v in (("service", fields.get("service")), ("scope", fields.get("scope") or f"repository:{self.ref.name}:pull")) if v}
+        url = realm + ("&" if "?" in realm else "?") + urllib.parse.urlencode(query)
+        response = self._open(url, {"Authorization": basic} if basic else {})
+        if getattr(response, "code", 0) != 200:
+            raise Problem(f"{realm}: the token service answered {getattr(response, 'code', '?')}" + ("" if basic else " to an anonymous request"))
+        try:
+            data = json.loads(response.read())
+            return "Bearer " + (data.get("token") or data["access_token"])
+        except (ValueError, KeyError, AttributeError) as error:
+            raise Problem(f"{realm}: no token in the answer") from error
+
+    def get(self, path: str, accept: tuple[str, ...] = ()):
+        """The open response for PATH below /v2/NAME/ (an HTTP error status is a Problem)."""
+        url = f"{self.base}/v2/{self.ref.name}/{path}"
+        headers = {"Accept": ", ".join(accept)} if accept else {}
+        if self.auth:
+            headers["Authorization"] = self.auth
+        response = self._open(url, headers)
+        if getattr(response, "code", 200) == 401:
+            self.auth = self._authorization(response.headers.get("WWW-Authenticate", ""))
+            response = self._open(url, {**headers, "Authorization": self.auth})
+        code = getattr(response, "code", 200)
+        if code != 200:
+            raise Problem(f"{url}: HTTP {code}")
+        return response
+
+    def manifest(self, reference: str) -> tuple[dict, bytes]:
+        """A manifest or index by tag or digest; a digest is checked against the bytes."""
+        with self.get(f"manifests/{urllib.parse.quote(reference, safe=':')}", OCI_MANIFEST_TYPES) as response:
+            body = response.read()
+        if reference.startswith("sha256:") and "sha256:" + sha256(body) != reference:
+            raise Problem(f"refused {self.ref.name} manifest {reference}: its bytes are sha256:{sha256(body)}")
+        try:
+            data = json.loads(body)
+        except ValueError as error:
+            raise Problem(f"{self.ref.name} manifest {reference} is not JSON") from error
+        if not isinstance(data, dict):
+            raise Problem(f"{self.ref.name} manifest {reference} is not an object")
+        return data, body
+
+    def blob(self, digest: str, into: Path) -> int:
+        """Streams a blob to INTO, refusing (and removing) one whose SHA-256 is not DIGEST; returns its size."""
+        if not OCI_DIGEST.match(digest):
+            raise Problem(f"{digest!r} is not a sha256 digest")
+        whole, size = hashlib.sha256(), 0
+        with self.get(f"blobs/{digest}") as response, into.open("wb") as out:
+            while piece := response.read(OCI_BLOCK):
+                whole.update(piece)
+                size += len(piece)
+                out.write(piece)
+        if "sha256:" + whole.hexdigest() != digest:
+            into.unlink(missing_ok=True)
+            raise Problem(f"refused blob {digest} of {self.ref.name}: its bytes are sha256:{whole.hexdigest()}")
+        return size
+
+
+def oci_pick(index: dict, wanted: str, name: str) -> str:
+    """The digest of the manifest of an image index for OS/ARCH[/VARIANT]."""
+    parts = wanted.split("/")
+    if len(parts) not in (2, 3) or not all(parts):
+        raise Usage(f"--platform {wanted!r} is not OS/ARCH or OS/ARCH/VARIANT")
+    seen = []
+    for entry in index.get("manifests", []):
+        found = entry.get("platform") or {}
+        label = "/".join(p for p in (found.get("os"), found.get("architecture"), found.get("variant")) if p)
+        seen.append(label or "?")
+        if found.get("os") == parts[0] and found.get("architecture") == parts[1] and (len(parts) == 2 or found.get("variant") == parts[2]):
+            return entry["digest"]
+    raise Problem(f"{name} has no image for {wanted}; it has {', '.join(seen) or 'none'}")
+
+
+def oci_layer_kind(media_type: str, head: bytes) -> str:
+    """`tar`, `gzip` or a refusal, from the layer's media type and its first bytes."""
+    if head.startswith(b"\x28\xb5\x2f\xfd") or media_type.endswith("zstd"):
+        raise Problem("a layer is compressed with zstd, which this tool cannot read (standard library only); pull an image whose layers are gzip")
+    if head.startswith(b"\x1f\x8b"):
+        return "gzip"
+    if "foreign" in media_type or "nondistributable" in media_type:
+        raise Problem(f"layer type {media_type} is fetched from another address, which this tool does not follow")
+    return "tar"
+
+
+def oci_selected(path: str, chosen: list[str]) -> bool:
+    return not chosen or any(path == c or path.startswith(c + "/") for c in chosen)
+
+
+def oci_inside(root: Path, target: Path) -> bool:
+    real, base = os.path.realpath(target), os.path.realpath(root)
+    return real == base or real.startswith(base + os.sep)
+
+
+def oci_remove(target: Path) -> None:
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
+
+
+def oci_apply_layer(archive: Path, dest: Path, chosen: list[str], notes: list[str]) -> int:
+    """Applies one layer below DEST for the chosen paths: whiteouts remove what lower layers wrote, then the members are written.
+
+    Returns the number of files written. Nothing is written outside DEST: a name that climbs out is refused, and a path
+    that passes through a link leading out is too.
+    """
+    with tarfile.open(archive, "r:*") as tar:
+        names = []
+        for member in tar:
+            name = posixpath.normpath(member.name.replace("\\", "/")).lstrip("/")
+            if name == ".." or name.startswith("../") or re.match(r"^[A-Za-z]:", name):
+                raise Problem(f"layer member {member.name!r} leaves the destination")
+            names.append(name)
+    whiteouts, opaque = [], []
+    for name in names:
+        base = posixpath.basename(name)
+        if base == ".wh..wh..opq":
+            opaque.append(posixpath.dirname(name))
+        elif base.startswith(".wh."):
+            whiteouts.append(posixpath.join(posixpath.dirname(name), base[4:]))
+    for directory in opaque:
+        target = dest / directory
+        if directory and oci_inside(dest, target) and target.is_dir():
+            for child in list(target.iterdir()):
+                oci_remove(child)
+    for path in whiteouts:
+        target = dest / path
+        if oci_inside(dest, target.parent) and (target.exists() or target.is_symlink()):
+            oci_remove(target)
+    written = 0
+    with tarfile.open(archive, "r:*") as tar:
+        for member in tar:
+            name = posixpath.normpath(member.name.replace("\\", "/")).lstrip("/")
+            if name in ("", ".") or posixpath.basename(name).startswith(".wh.") or not oci_selected(name, chosen):
+                continue
+            target = dest / name
+            if not oci_inside(dest, target.parent):
+                raise Problem(f"layer member {member.name!r} passes through a link that leaves the destination")
+            if member.isdir():
+                if target.exists() and not target.is_dir():
+                    oci_remove(target)
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                oci_remove(target)
+            if member.isreg():
+                source = tar.extractfile(member)
+                assert source is not None
+                with target.open("wb") as out:
+                    shutil.copyfileobj(source, out, OCI_BLOCK)
+                os.chmod(target, (member.mode & 0o777) | 0o600)
+                written += 1
+            elif member.issym():
+                link = member.linkname.replace("\\", "/")
+                resolved = posixpath.normpath(link.lstrip("/")) if link.startswith("/") else posixpath.normpath(posixpath.join(posixpath.dirname(name), link))
+                if resolved == ".." or resolved.startswith("../"):
+                    raise Problem(f"layer link {member.name!r} points to {member.linkname!r}, outside the destination")
+                try:
+                    os.symlink(os.path.relpath(dest / resolved, target.parent), target)
+                except OSError as error:
+                    notes.append(f"link {name} -> {link} was not made: {error}")
+                else:
+                    written += 1
+            elif member.islnk():
+                source_path = dest / posixpath.normpath(member.linkname.replace("\\", "/")).lstrip("/")
+                if not oci_inside(dest, source_path) or not source_path.is_file():
+                    raise Problem(f"layer hard link {member.name!r} names {member.linkname!r}, which was not extracted; name its folder in --path too")
+                shutil.copyfile(source_path, target)
+                written += 1
+    return written
+
+
+def oci_pull(text: str, out: Path, platform_name: str | None = None, paths: list[str] | None = None, insecure: bool = False, report: Callable[[str], None] = print) -> dict:
+    """Pulls an image's layers from its registry and writes the chosen paths of the merged file system below OUT.
+
+    The paths keep their place in the image (`/opt/flutter/bin/cache` is OUT/opt/flutter/bin/cache); none named: every file.
+    Every blob is checked against its digest before it is read, and a manifest named by digest against its bytes.
+    """
+    ref = parse_oci_reference(text)
+    chosen = []
+    for path in paths or []:
+        clean = posixpath.normpath(path.replace("\\", "/")).strip("/")
+        if clean in ("", ".") or clean == ".." or clean.startswith("../"):
+            raise Usage(f"--path {path!r} is not a path inside the image")
+        chosen.append(clean)
+    wanted = platform_name or oci_host_platform()
+    client = OciClient(ref, insecure)
+    manifest, _ = client.manifest(ref.reference)
+    shown = f"{ref.registry}/{ref.name}"
+    if manifest.get("mediaType") in OCI_INDEX_TYPES or ("manifests" in manifest and "layers" not in manifest):
+        digest = oci_pick(manifest, wanted, shown)
+        report(f"oci pull {shown}: {wanted} is {digest}")
+        manifest, _ = client.manifest(digest)
+    layers = manifest.get("layers")
+    config = manifest.get("config") or {}
+    if not isinstance(layers, list) or not config.get("digest"):
+        raise Problem(f"{shown}: not an image manifest (it has no config and layers)")
+    with tempfile.TemporaryDirectory(prefix="oci-") as scratch:
+        one = Path(scratch) / "blob"
+        client.blob(config["digest"], one)
+        try:
+            info = json.loads(one.read_bytes())
+        except ValueError as error:
+            raise Problem(f"{shown}: its config is not JSON") from error
+        have = f"{info.get('os', '?')}/{info.get('architecture', '?')}"
+        if have.split("/") != wanted.split("/")[:2]:
+            raise Problem(f"{shown} is an image for {have}, not {wanted}")
+        out.mkdir(parents=True, exist_ok=True)
+        notes: list[str] = []
+        written = 0
+        for number, layer in enumerate(layers, 1):
+            digest = layer.get("digest", "")
+            size = client.blob(digest, one)
+            with one.open("rb") as handle:
+                head = handle.read(8)
+            kind = oci_layer_kind(layer.get("mediaType", ""), head)
+            report(f"oci pull {shown}: layer {number}/{len(layers)} {digest[:19]} ({size} bytes, {kind})")
+            written += oci_apply_layer(one, out, chosen, notes)
+    for note in notes:
+        report(f"oci pull {shown}: {note}")
+    return {"image": shown, "platform": wanted, "layers": len(layers), "files": written, "config": info}
+
+
+def oci_command(ctx: Ctx, args: argparse.Namespace) -> int:
+    result = oci_pull(args.ref, args.out, args.platform, args.path, args.insecure)
+    print(f"ok: {result['files']} files from {result['layers']} layers of {result['image']} ({result['platform']}) below {args.out}")
+    return 0
+
+
+def add_oci(sub: argparse._SubParsersAction) -> None:
+    parser = sub.add_parser("oci", help="pull an image's files from any registry (the distribution protocol podman and docker use)")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    pull = commands.add_parser("pull", help="write the chosen paths of an image's file system below a folder")
+    pull.add_argument("ref", metavar="REF", help="[REGISTRY/]NAME[:TAG][@sha256:DIGEST], for example registry.example/org/image:tag")
+    pull.add_argument("--out", type=Path, required=True, metavar="DIR", help="where the files go, each at its path in the image")
+    pull.add_argument("--platform", metavar="OS/ARCH", help="the image of an index to take (default: linux and this machine's architecture)")
+    pull.add_argument("--path", action="append", default=[], metavar="PATH", help="a file or folder of the image to write, repeatable (default: all of it)")
+    pull.add_argument("--insecure", action="store_true", help="speak plain HTTP to the registry (a loopback address already does)")
+    pull.set_defaults(run=oci_command)
+
+
+SECTIONS.append(add_oci)
+
+
 class Installer:
     """What `sdk install` does for one platform, prefix and set of groups."""
 
@@ -4337,6 +4745,20 @@ class Installer:
         run_tool(command, env, directory)
         stamp.write_bytes((flutter_tool_stamp(directory, self.windows, tool_args) + ("\r\n" if self.windows else "\n")).encode("utf-8"))
 
+    def engine_from_image(self, directory: Path) -> None:
+        """Pulls `[flutter] engine_image_path` of the image into the checkout's bin/cache."""
+        cfg = self.ctx.cfg.flutter
+        pulled = self.prefix / "flutter-image"
+        shutil.rmtree(pulled, ignore_errors=True)
+        arch = "amd64" if self.plat.endswith("x64") else self.plat.split("-", 1)[1]
+        oci_pull(cfg.engine_image, pulled, cfg.engine_image_platform or f"linux/{arch}", [cfg.engine_image_path], report=lambda line: self.report("flutter precache", line))
+        source = pulled / cfg.engine_image_path.strip("/")
+        if not source.is_dir():
+            raise Problem(f"the image {cfg.engine_image} has no folder {cfg.engine_image_path}")
+        shutil.copytree(source, directory / "bin" / "cache", dirs_exist_ok=True, symlinks=True)
+        shutil.rmtree(pulled, ignore_errors=True)
+        self.report("flutter precache", f"cache copied from {cfg.engine_image}")
+
     def engine_mirror(self, engine: str) -> Path | None:
         """The deps checkout's copy of the engine's release (`[deps.engine]`), which the precache reads with no network; None when there is none."""
         folder = self.ctx.cfg.deps.engine.folder
@@ -4360,8 +4782,8 @@ class Installer:
         cfg = self.ctx.cfg.flutter
         arch = self.plat.split("-", 1)[1]
         engine = next((i.version for i in self.items if f"{i.group} {i.name}" == cfg.engine_item), None)
-        if not cfg.engine_release:
-            self.report("flutter precache", "not configured ([flutter] engine_release)")
+        if not cfg.engine_release and not cfg.engine_image:
+            self.report("flutter precache", "not configured ([flutter] engine_image or engine_release)")
             return
         missing = precache_missing(directory, self.precache, arch, engine)
         tool_args = os.environ.get("FLUTTER_TOOL_ARGS", "")
@@ -4380,11 +4802,22 @@ class Installer:
         if engine is None:
             raise Problem(f"[flutter] engine_item names no `{cfg.engine_item}` row to fill {{engine}} in engine_release with")
         base = cfg.engine_release.replace("{engine}", engine)
-        mirror = self.engine_mirror(engine)
+        use_image = bool(cfg.engine_image) and self.plat.startswith("linux")
+        if cfg.engine_image and not use_image and not cfg.engine_release:
+            raise Problem(f"[flutter] engine_image holds Linux binaries and this is {self.plat}; install in a Linux container, or name an engine_release for this platform")
+        mirror = None if use_image else self.engine_mirror(engine)
         tree = self.prefix / "flutter-artifacts"
+        if use_image:
+            # The cache comes from the image whole; the address flutter is given then holds nothing, so a request it makes fails.
+            tree.mkdir(parents=True, exist_ok=True)
+            if missing or not self.flutter_dart_ready(directory):
+                self.engine_from_image(directory)
+                missing = precache_missing(directory, self.precache, arch, engine)
+                if missing:
+                    raise Problem(f"the image {cfg.engine_image} holds no cache for " + ", ".join(f"{k} ({v})" for k, v in missing.items()) + f" at {cfg.engine_image_path}")
         # Fetching the release is needed only for the commands that read its storage: a checkout whose Dart SDK is
         # in place and whose engine files are all there needs none to build the tool.
-        if missing or not self.flutter_dart_ready(directory):
+        elif missing or not self.flutter_dart_ready(directory):
             self.report("flutter precache", f"reading {mirror}" if mirror else f"fetching {base}")
             self.report("flutter precache", f"{fetch_engine_tree(mirror or base, tree)} files {'copied' if mirror else 'fetched'}")
         flutter = str(directory / "bin" / ("flutter.bat" if self.windows else "flutter"))
@@ -5528,7 +5961,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.root is None:
-            if own_commit() is None and args.section != "help":
+            if own_commit() is None and args.section not in ("help", "oci"):
                 parser.error("this is the overlay's own copy: pass --root DIR to name the repository")
             args.root = Path(__file__).resolve().parent.parent
         return args.run(Ctx(args.root.resolve(), args.config.resolve() if args.config else None), args)

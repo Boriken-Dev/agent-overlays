@@ -1046,7 +1046,7 @@ def test_without_an_engine_release_nothing_is_precached_and_google_is_never_aske
     assert install(build, root, tmp_path / "sdk") == 0
     assert "flutter precache" in capsys.readouterr().out and runs == [] and [u for u in asked if "rust-lang" not in u] == []
     assert install(build, root, tmp_path / "sdk", "--check") == 0
-    assert "not configured ([flutter] engine_release)" in capsys.readouterr().out
+    assert "not configured ([flutter] engine_image or engine_release)" in capsys.readouterr().out
 
 
 def test_check_names_each_platform_not_yet_precached(build, tmp_path, machine, monkeypatch, capsys):
@@ -1152,3 +1152,82 @@ def test_groups_app_alone_installs_a_cargo_row_with_the_path_cargo(build, tmp_pa
     monkeypatch.setattr(build.shutil, "which", lambda name, *a, **k: "/usr/bin/cargo")
     assert install(build, root, tmp_path / "sdk", "--groups", "app") == 0
     assert [c for c, _ in seen] == [["/usr/bin/cargo", "install", "cargo-thing", "--version", "0.3.0", "--locked"]]
+
+
+# --- the engine's cache taken from an image -------------------------------------------------------------------------------
+
+
+def image_cache_layer(with_web: bool = True) -> bytes:
+    from test_build_oci import make_tar
+
+    members = [
+        ("opt/flutter/bin/cache/engine.stamp", (ENGINE + "\n").encode(), "file"),
+        ("opt/flutter/bin/cache/engine-dart-sdk.stamp", (ENGINE + "\n").encode(), "file"),
+        ("opt/flutter/bin/cache/dart-sdk/bin/dart", b"dart", "file"),
+        ("opt/flutter/README", b"not part of the cache", "file"),
+    ]
+    if with_web:
+        members.append(("opt/flutter/bin/cache/flutter_web_sdk/lib.txt", b"web", "file"))
+    return make_tar(members, compress=True)
+
+
+def image_cfg(reg) -> str:
+    return f'engine_image = "{reg.ref}:latest"\nengine_image_path = "opt/flutter/bin/cache"\nengine_image_platform = "linux/amd64"\n'
+
+
+def test_the_engine_cache_comes_from_an_image_with_no_flutter_command_and_no_request_to_a_release(build, tmp_path, machine, monkeypatch, capsys):
+    from test_build_oci import Registry
+
+    reg = Registry(layers={"c": (image_cache_layer(), "application/vnd.oci.image.layer.v1.tar+gzip")})
+    try:
+        root, commit, asked, runs, _ = flutter_setup(build, tmp_path, machine, monkeypatch, extra_cfg=image_cfg(reg))
+        prefix = tmp_path / "sdk"
+        assert install(build, root, prefix) == 0
+        cache = prefix / "git" / "flutter" / commit[:12] / "bin" / "cache"
+        assert (cache / "flutter_web_sdk" / "lib.txt").read_bytes() == b"web" and (cache / "engine.stamp").read_text().strip() == ENGINE
+        assert not (cache.parent.parent / "README").exists(), "only the cache folder of the image is taken"
+        assert runs == [], "the image held the cache: flutter precache is not run"
+        assert not any("releases.test" in u or "googleapis" in u for u in asked)
+        out = capsys.readouterr().out
+        assert "cache copied from" in out and "installed" in out
+        assert install(build, root, prefix, "--check") == 0
+    finally:
+        reg.close()
+
+
+def test_an_image_without_the_platforms_cache_stops_the_install_naming_it(build, tmp_path, machine, monkeypatch, capsys):
+    from test_build_oci import Registry
+
+    reg = Registry(layers={"c": (image_cache_layer(with_web=False), "application/vnd.oci.image.layer.v1.tar+gzip")})
+    try:
+        root, _, _, runs, _ = flutter_setup(build, tmp_path, machine, monkeypatch, extra_cfg=image_cfg(reg))
+        assert install(build, root, tmp_path / "sdk") == 1
+        assert "holds no cache for web" in capsys.readouterr().err and runs == []
+    finally:
+        reg.close()
+
+
+def test_an_image_is_preferred_to_a_release_when_both_are_named(build, tmp_path, machine, monkeypatch):
+    from test_build_oci import Registry
+
+    reg = Registry(layers={"c": (image_cache_layer(), "application/vnd.oci.image.layer.v1.tar+gzip")})
+    try:
+        root, _, asked, runs, _ = flutter_setup(build, tmp_path, machine, monkeypatch, extra_cfg=image_cfg(reg))
+        assert install(build, root, tmp_path / "sdk") == 0
+        assert not any(u.startswith("https://releases.test") for u in asked) and runs == []
+    finally:
+        reg.close()
+
+
+def test_an_image_is_for_linux_and_another_platform_is_told_so_unless_a_release_is_named(build, tmp_path, machine, monkeypatch, capsys):
+    from test_build_oci import Registry
+
+    reg = Registry(layers={"c": (image_cache_layer(), "application/vnd.oci.image.layer.v1.tar+gzip")})
+    try:
+        root, _, asked, runs, _ = flutter_setup(build, tmp_path, machine, monkeypatch, release="", extra_cfg=image_cfg(reg))
+        argv = ["--root", str(root), "sdk", "install", "--platform", "windows-x64", "--prefix", str(tmp_path / "sdk")]
+        assert build.main(argv) == 1
+        assert "engine_image holds Linux binaries and this is windows-x64" in capsys.readouterr().err
+        assert runs == [] and not any(path == f"/v2/{org/flutter}/manifests/latest" for path, _ in reg.requests)
+    finally:
+        reg.close()
