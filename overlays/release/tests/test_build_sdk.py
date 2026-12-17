@@ -773,7 +773,7 @@ sdks:
 
 
 def flutter_setup(
-    build, tmp_path, machine, monkeypatch, *, release: str = RELEASE, asks: tuple[str, ...] = ("/flutter_infra_release/flutter/web/a.zip",), precache: str = '["web"]', tools_lock: bool = True
+    build, tmp_path, machine, monkeypatch, *, release: str = RELEASE, asks: tuple[str, ...] = ("/flutter_infra_release/flutter/web/a.zip",), precache: str = '["web"]', tools_lock: bool = True, extra_cfg: str = ""
 ):
     """A fake Flutter origin, a locked row for it and an engine release; `flutter precache` is a fake that asks `asks`."""
     import hashlib
@@ -795,6 +795,7 @@ def flutter_setup(
         f'[sdk]\ninstall = ["core", "app"]\ngroups = ["core", "app"]\ngit_urls = {{ flutter = "{origin.as_uri()}" }}\n'
         f'[flutter]\nsdk_item = "app flutter"\nengine_release = "{release}"\nprecache = {precache}\n'
         + ('tools_lock = "tools/flutter_tools.lock"\n' if tools_lock else "")
+        + extra_cfg
     )
     root = sdk_repo(build, tmp_path, rows, cfg)
     if tools_lock:
@@ -876,6 +877,57 @@ def test_the_flutter_sdk_is_cloned_on_the_branch_with_its_tags_and_precached_fro
     assert install(build, root, prefix) == 0 and len(runs) == 3, "a precached checkout is left alone"
     assert install(build, root, prefix, "--check") == 0
     assert "flutter precache web" in capsys.readouterr().out
+
+
+MIRROR_CFG = '[deps.engine]\nfolder = "engine"\n'
+
+
+def engine_mirror_in(build, deps: Path) -> Path:
+    """The folder `[deps.engine]` writes for ENGINE_FILES: MANIFEST.txt and each asset."""
+    import hashlib
+
+    mirror = deps / "engine" / ENGINE
+    mirror.mkdir(parents=True)
+    entries = {p: (hashlib.sha256(b).hexdigest(), len(b), p.rsplit("/", 1)[1]) for p, b in ENGINE_FILES.items()}
+    (mirror / "MANIFEST.txt").write_text(build.engine_manifest_text(entries, ENGINE), encoding="utf-8")
+    for path, body in ENGINE_FILES.items():
+        (mirror / path.rsplit("/", 1)[1]).write_bytes(body)
+    return mirror
+
+
+def test_the_engine_is_precached_from_the_deps_branchs_mirror_with_no_request_to_the_release(build, tmp_path, machine, monkeypatch, capsys):
+    root, commit, asked, runs, answers = flutter_setup(build, tmp_path, machine, monkeypatch, extra_cfg=MIRROR_CFG)
+    deps = tmp_path / "deps"
+    mirror = engine_mirror_in(build, deps)
+    prefix = tmp_path / "sdk"
+    assert install(build, root, prefix, "--deps", str(deps)) == 0
+    tree = prefix / "flutter-artifacts" / "flutter_infra_release" / "flutter" / "web"
+    assert (tree / "a.zip").read_bytes() == b"aaa" and (tree / "b.zip").read_bytes() == b"bbbb"
+    assert [c[1:] for c, _, _ in runs] == [["config", "--no-analytics", "--no-cli-animations"], ["precache", "--web"], ["--version"]]
+    assert answers == [("/flutter_infra_release/flutter/web/a.zip", 200)], "flutter's own requests are answered from the copied tree"
+    assert not any("releases.test" in u for u in asked), "the release is never asked"
+    out = capsys.readouterr().out
+    assert f"reading {mirror}" in out and "2 files copied" in out and "installed" in out
+
+
+def test_without_the_mirror_the_release_is_read_and_the_report_says_why(build, tmp_path, machine, monkeypatch, capsys):
+    root, _, asked, runs, _ = flutter_setup(build, tmp_path, machine, monkeypatch, extra_cfg=MIRROR_CFG)
+    deps = tmp_path / "deps"
+    deps.mkdir()
+    assert install(build, root, tmp_path / "sdk", "--deps", str(deps)) == 0
+    assert "holds no engine mirror; using the release" in capsys.readouterr().out
+    assert any(u.endswith("MANIFEST.txt") and "releases.test" in u for u in asked) and len(runs) == 3
+
+
+def test_a_mirror_file_that_is_not_what_its_manifest_says_stops_the_install(build, tmp_path, machine, monkeypatch, capsys):
+    root, _, asked, runs, _ = flutter_setup(build, tmp_path, machine, monkeypatch, extra_cfg=MIRROR_CFG)
+    deps = tmp_path / "deps"
+    mirror = engine_mirror_in(build, deps)
+    (mirror / "b.zip").write_bytes(b"BBBB")
+    assert install(build, root, tmp_path / "sdk", "--deps", str(deps)) == 1
+    err = capsys.readouterr().err
+    assert "refused" in err and "b.zip" in err
+    assert runs == [] and not any("releases.test" in u for u in asked)
 
 
 def test_the_tool_is_built_offline_before_any_flutter_command_with_the_launchers_stamp(build, tmp_path, machine, monkeypatch, capsys):

@@ -545,7 +545,7 @@ MANIFEST = "manifest.json"
 MANIFEST_FORMAT = 1
 MANIFEST_FORMATS = (1, 2)
 # What `deps sync` writes into manifest.json; every other top-level key is another writer's and is kept.
-OWNED_KEYS = {"format", "sourceCommit", "cargoLockSha256", "crates", "gitSources", "vendors", "pub", "cdn", "trees"}
+OWNED_KEYS = {"format", "sourceCommit", "cargoLockSha256", "crates", "gitSources", "vendors", "pub", "cdn", "trees", "engine"}
 # Directories at a package's top that compiling never reads, and at any depth the ones that hold
 # only test data.
 DROP_TOP = {
@@ -1524,6 +1524,17 @@ class DirView:
         target = self.path / rel
         return target.read_bytes() if target.is_file() else None
 
+    def digest(self, rel: str) -> str | None:
+        """The SHA-256 of a file, read in pieces, or None when it is not there."""
+        target = self.path / rel
+        if not target.is_file():
+            return None
+        whole = hashlib.sha256()
+        with target.open("rb") as handle:
+            while piece := handle.read(1 << 20):
+                whole.update(piece)
+        return whole.hexdigest()
+
     def files(self, rel: str) -> list[str]:
         """The files below a folder, as paths relative to it."""
         base = self.path / rel
@@ -1543,6 +1554,10 @@ class RefView:
     def read(self, rel: str) -> bytes | None:
         done = subprocess.run(["git", "-C", str(self.root), "show", f"{self.commit}:{rel}"], capture_output=True)
         return done.stdout if done.returncode == 0 else None
+
+    def digest(self, rel: str) -> str | None:
+        body = self.read(rel)
+        return None if body is None else sha256(body)
 
     def files(self, rel: str) -> list[str]:
         done = subprocess.run(["git", "-C", str(self.root), "ls-tree", "-r", "--name-only", "-z", self.commit, "--", rel], capture_output=True)
@@ -2031,7 +2046,7 @@ def deps_refresh(ctx: Ctx, args: argparse.Namespace) -> int:
     deps = find_deps(ctx, args.deps)
     if not git_ok("symbolic-ref", "-q", "HEAD", cwd=deps):
         raise Problem(f"{deps} is not on a branch; `deps init` makes one, or git -C {deps} checkout -B {cfg.branch} origin/{cfg.branch}")
-    generated = [*folders, "pub", "cdn", *[t.path for t in ctx.cfg.deps.tree], MANIFEST]
+    generated = [*folders, "pub", "cdn", *[t.path for t in ctx.cfg.deps.tree], *([cfg.engine.folder] if cfg.engine.folder else []), MANIFEST]
     dirty = run_git("status", "--porcelain", "--", ".", *[f":!{g}" for g in generated], cwd=deps)
     if dirty:
         raise Problem(f"{deps} has changes outside {', '.join(generated)}: {dirty.splitlines()[0]}")
@@ -2349,6 +2364,15 @@ SCHEMA["deps"].keys["tree"] = Key(
         "path": Key("str", REQUIRED, "The folder on the deps branch, for example cdn/office-js."),
         "license": Key("str", "", "A path in the tree that the pin must name."),
         "url": Key("str", "https://codeload.github.com/{repo}/tar.gz/{commit}", "Where the archive of the commit is fetched, over {repo} and {commit}; a mirror may replace it."),
+    },
+)
+SCHEMA["deps"].keys["engine"] = Key(
+    "table",
+    None,
+    "The pinned Flutter engine's release on the deps branch, so `sdk install` precaches with no network (off when `folder` is empty).",
+    {
+        "folder": Key("str", "", "The folder of the deps branch, for example engine: `ENGINE/` below it holds MANIFEST.txt and the assets of the release `[flutter] engine_release` names, for the engine `[flutter] engine_item` pins. One engine at a time."),
+        "include": Key("strs", [], "Only the manifest paths matching one of these globs (`fnmatch`, for example `*/windows-x64/*`); empty: every file of the release. The MANIFEST.txt on the branch lists the files carried."),
     },
 )
 SCHEMA["flutter"] = Key(
@@ -2882,6 +2906,129 @@ def tree_check(ctx: Ctx, view: Any, lock: Lock) -> tuple[list[str], list[str]]:
     return found, notes
 
 
+def engine_source(ctx: Ctx) -> tuple[str, str]:
+    """(the engine revision, the address of its release) that `[deps.engine]` mirrors."""
+    cfg = ctx.cfg.flutter
+    engine = next((i.version for i in read_sdk_lock(ctx) if f"{i.group} {i.name}" == cfg.engine_item), None)
+    if engine is None:
+        raise Problem(f"[deps.engine]: {ctx.cfg.sdk.lock} has no `{cfg.engine_item}` row, the engine to mirror")
+    if not cfg.engine_release:
+        raise Problem("[deps.engine]: [flutter] engine_release names the release to mirror and is not set")
+    return engine, cfg.engine_release.replace("{engine}", engine).rstrip("/")
+
+
+def engine_entries(ctx: Ctx, entries: dict[str, tuple[str, int, str]]) -> dict[str, tuple[str, int, str]]:
+    """The release's files `[deps.engine] include` keeps."""
+    globs = ctx.cfg.deps.engine.include
+    return {p: e for p, e in entries.items() if not globs or any(fnmatch.fnmatchcase(p, g) for g in globs)}
+
+
+def engine_manifest_text(entries: dict[str, tuple[str, int, str]], engine: str) -> str:
+    lines = [f"# Flutter engine {engine}: the files of its release that this branch carries, unchanged.", "# path\tsha256\tsize\tasset"]
+    lines += [f"{path}\t{digest}\t{size}\t{asset}" for path, (digest, size, asset) in sorted(entries.items())]
+    return "\n".join(lines) + "\n"
+
+
+def sync_engine(ctx: Ctx, deps_dir: Path, args: Any) -> tuple[list[str], dict]:
+    """`ENGINE/` of the engine folder equal to the release's manifest (minus `include`), each file checked by its hash."""
+    cfg = ctx.cfg.deps.engine
+    if not cfg.folder:
+        return [], {}
+    engine, base = engine_source(ctx)
+    allow = Allow(ctx.cfg.deps.allow)
+    wanted = engine_entries(ctx, engine_manifest(fetch(f"{base}/MANIFEST.txt").decode("utf-8")))
+    if not wanted:
+        raise Problem(f"{base}/MANIFEST.txt lists no file that [deps.engine] include keeps")
+    folder = deps_dir / cfg.folder / engine
+    changes: list[str] = []
+
+    def copy(item: tuple[str, tuple[str, int, str]]) -> str | None:
+        path, (digest, size, asset) = item
+        target = folder / asset
+        body = target.read_bytes() if target.is_file() else None
+        fetched = body is None or len(body) != size or sha256(body) != digest
+        if fetched:
+            body = fetch(f"{base}/{urllib.parse.quote(asset)}")
+            if len(body) != size or sha256(body) != digest:
+                raise Problem(f"refused {base}/{asset}: {len(body)} bytes with SHA-256 {sha256(body)}, MANIFEST.txt says {size} and {digest}")
+        assert body is not None
+        kind = flagged_kind(body, asset)
+        if kind and not allow.permits(f"{cfg.folder}/{engine}/{asset}", kind):
+            raise Problem(f"{cfg.folder}/{engine}/{asset}: {kind}, which the scanner would refuse; [deps] allow lets a kind through one path: {cfg.folder}/*:{kind}")
+        if not fetched:
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_name(target.name + ".partial")
+        partial.write_bytes(body)
+        os.replace(partial, target)
+        return f"added {cfg.folder}/{engine}/{asset}"
+
+    with ThreadPoolExecutor(max_workers=max(1, ctx.cfg.deps.jobs)) as pool:
+        changes += [line for line in pool.map(copy, sorted(wanted.items())) if line]
+    text = engine_manifest_text(wanted, engine)
+    listing = folder / "MANIFEST.txt"
+    if not listing.is_file() or listing.read_text(encoding="utf-8") != text:
+        listing.write_bytes(text.encode("utf-8"))
+        changes.append(f"wrote {cfg.folder}/{engine}/MANIFEST.txt")
+    keep = {(folder / a).resolve() for _, _, a in wanted.values()} | {listing.resolve()}
+    root = deps_dir / cfg.folder
+    for file in sorted(f for f in root.rglob("*") if f.is_file()):
+        if file.resolve() not in keep:
+            file.unlink()
+            changes.append(f"removed {cfg.folder}/{file.relative_to(root).as_posix()}")
+    for directory in sorted((d for d in root.rglob("*") if d.is_dir()), key=lambda d: len(d.parts), reverse=True):
+        if not any(directory.iterdir()):
+            directory.rmdir()
+    record = {
+        "engine": engine,
+        "release": base,
+        "folder": f"{cfg.folder}/{engine}",
+        "files": [{"path": p, "asset": a, "sha256": d, "bytes": n} for p, (d, n, a) in sorted(wanted.items())],
+    }
+    return changes, {"engine": record}
+
+
+def engine_check(ctx: Ctx, view: Any, lock: Lock) -> tuple[list[str], list[str]]:
+    """The engine mirror is the pinned engine's: its manifest, every file it lists (by hash unless quick) and nothing else."""
+    cfg = ctx.cfg.deps.engine
+    if not cfg.folder:
+        return [], []
+    try:
+        engine, _ = engine_source(ctx)
+    except Problem as problem:
+        return [str(problem)], []
+    folder = f"{cfg.folder}/{engine}"
+    listing = view.read(f"{folder}/MANIFEST.txt")
+    if listing is None:
+        return [f"{folder}/MANIFEST.txt: missing, the engine {engine[:12]} is not mirrored; refresh the deps branch"], []
+    try:
+        wanted = engine_manifest(listing.decode("utf-8"))
+    except (Problem, UnicodeDecodeError) as error:
+        return [f"{folder}/MANIFEST.txt: {error}"], []
+    found: list[str] = []
+    deep = not getattr(ctx, "quick", False)
+    for path, (digest, size, asset) in sorted(wanted.items()):
+        where = f"{folder}/{asset}"
+        if not view.exists(where):
+            found.append(f"{where}: missing, {folder}/MANIFEST.txt names it")
+        elif deep and view.digest(where) != digest:
+            found.append(f"{where}: SHA-256 is not the manifest's {digest}")
+    have = set(view.files(cfg.folder))
+    listed = {f"{engine}/{a}" for _, _, a in wanted.values()} | {f"{engine}/MANIFEST.txt"}
+    found += [f"{cfg.folder}/{rel}: not in {folder}/MANIFEST.txt" for rel in sorted(have - listed)]
+    try:
+        manifest = json.loads(view.read(MANIFEST) or b"{}")
+    except ValueError:
+        manifest = {}
+    recorded = manifest.get("engine") if isinstance(manifest, dict) else None
+    notes = []
+    if not isinstance(recorded, dict):
+        notes.append(f"{MANIFEST} records no engine")
+    elif recorded.get("engine") != engine:
+        found.append(f"{MANIFEST}: engine is {recorded.get('engine')}, the lock pins {engine}")
+    return found, notes
+
+
 def deps_tree_pin(ctx: Ctx, args: argparse.Namespace) -> int:
     """Points a tree's pin file at a commit: fetches it and writes its `commit` and every file's SHA-256."""
     tree = next((t for t in ctx.cfg.deps.tree if t.name == args.name), None)
@@ -2904,8 +3051,8 @@ def deps_tree_pin(ctx: Ctx, args: argparse.Namespace) -> int:
     return 0
 
 
-DEPS_SYNCS.extend([sync_pub, sync_cdn, sync_trees])
-DEPS_CHECKS.extend([pub_check, cdn_check, tree_check])
+DEPS_SYNCS.extend([sync_pub, sync_cdn, sync_trees, sync_engine])
+DEPS_CHECKS.extend([pub_check, cdn_check, tree_check, engine_check])
 
 
 # --- offline plan: what an offline build of the repository needs -----------------------------------------------
@@ -3733,13 +3880,26 @@ def engine_manifest(text: str) -> dict[str, tuple[str, int, str]]:
     return entries
 
 
-def fetch_engine_tree(base: str, tree: Path) -> int:
+def fetch_engine_tree(base: str | Path, tree: Path) -> int:
     """Puts the assets of an engine release back in the layout Flutter's storage has, below `tree`; returns how many were fetched.
 
-    A file already there with the manifest's size and SHA-256 is kept. A download that is not what the manifest says is refused.
+    BASE is the release's address, or a folder holding its MANIFEST.txt and assets (the deps branch's mirror), which is read
+    with no network. A file already there with the manifest's size and SHA-256 is kept. A file that is not what the manifest
+    says is refused.
     """
-    base = base.rstrip("/")
-    entries = engine_manifest(fetch(f"{base}/MANIFEST.txt").decode("utf-8"))
+    if isinstance(base, Path):
+        def get(name: str) -> bytes:
+            try:
+                return (base / name).read_bytes()
+            except OSError as error:
+                raise Problem(f"{base / name}: {error}") from error
+    else:
+        base = base.rstrip("/")
+
+        def get(name: str) -> bytes:
+            return fetch(f"{base}/{urllib.parse.quote(name) if name != 'MANIFEST.txt' else name}")
+
+    entries = engine_manifest(get("MANIFEST.txt").decode("utf-8"))
     if not entries:
         raise Problem(f"{base}/MANIFEST.txt lists nothing")
     fetched = 0
@@ -3747,7 +3907,7 @@ def fetch_engine_tree(base: str, tree: Path) -> int:
         target = tree / path
         if target.is_file() and target.stat().st_size == size and sha256(target.read_bytes()) == digest:
             continue
-        data = fetch(f"{base}/{urllib.parse.quote(asset)}")
+        data = get(asset)
         if len(data) != size or sha256(data) != digest:
             raise Problem(f"refused {base}/{asset}: {len(data)} bytes with SHA-256 {sha256(data)}, MANIFEST.txt says {size} and {digest}")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -4177,6 +4337,21 @@ class Installer:
         run_tool(command, env, directory)
         stamp.write_bytes((flutter_tool_stamp(directory, self.windows, tool_args) + ("\r\n" if self.windows else "\n")).encode("utf-8"))
 
+    def engine_mirror(self, engine: str) -> Path | None:
+        """The deps checkout's copy of the engine's release (`[deps.engine]`), which the precache reads with no network; None when there is none."""
+        folder = self.ctx.cfg.deps.engine.folder
+        if not folder:
+            return None
+        deps, why = self.deps_checkout()
+        if deps is None:
+            self.report("flutter precache", f"no deps checkout for the engine mirror ({why}); using the release")
+            return None
+        mirror = deps / folder / engine
+        if not (mirror / "MANIFEST.txt").is_file():
+            self.report("flutter precache", f"{mirror} holds no engine mirror; using the release")
+            return None
+        return mirror
+
     def flutter_precache(self, directory: Path, url: str) -> None:
         """The Flutter SDK precached for `[flutter] precache` from the engine's release, never from Google's storage.
 
@@ -4205,12 +4380,13 @@ class Installer:
         if engine is None:
             raise Problem(f"[flutter] engine_item names no `{cfg.engine_item}` row to fill {{engine}} in engine_release with")
         base = cfg.engine_release.replace("{engine}", engine)
+        mirror = self.engine_mirror(engine)
         tree = self.prefix / "flutter-artifacts"
         # Fetching the release is needed only for the commands that read its storage: a checkout whose Dart SDK is
         # in place and whose engine files are all there needs none to build the tool.
         if missing or not self.flutter_dart_ready(directory):
-            self.report("flutter precache", f"fetching {base}")
-            self.report("flutter precache", f"{fetch_engine_tree(base, tree)} files fetched")
+            self.report("flutter precache", f"reading {mirror}" if mirror else f"fetching {base}")
+            self.report("flutter precache", f"{fetch_engine_tree(mirror or base, tree)} files {'copied' if mirror else 'fetched'}")
         flutter = str(directory / "bin" / ("flutter.bat" if self.windows else "flutter"))
         with serve_tree(tree) as (port, misses):
             env = {

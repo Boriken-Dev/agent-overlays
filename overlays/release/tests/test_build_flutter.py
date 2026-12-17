@@ -1102,3 +1102,156 @@ def test_a_tools_lock_that_is_not_a_file_stops_the_refresh(build, app, capsys):
     ctx_for(build, root, TOOLS_CFG)
     assert sync(build, root, cache, deps) == 1
     assert "[flutter] tools_lock: tools/flutter_tools.lock is not a file" in capsys.readouterr().err
+
+
+# --- the engine release on the deps branch ----------------------------------------------------------------------------
+
+ENGINE_HASH = "e" * 40
+ENGINE_RELEASE = "https://releases.test/engine-{engine}"
+ENGINE_BLOBS = {
+    "flutter_infra_release/flutter/e/dart-sdk-linux-x64.zip": FLAGGED["zip"] + b"dart",
+    "flutter_infra_release/flutter/e/windows-x64/artifacts.zip": FLAGGED["zip"] + b"windows",
+    "flutter_infra_release/flutter/e/engine_stamp.json": b'{"engine": "e"}\n',
+    "flutter_infra_release/gradle-wrapper/g/gradle-wrapper.tgz": FLAGGED["gzip"] + b"gradle",
+}
+ENGINE_CFG = '[flutter]\nengine_release = "' + ENGINE_RELEASE + '"\n[deps]\nallow = ["engine/*:zip", "engine/*:gzip"]\n[deps.engine]\nfolder = "engine"\n'
+
+
+def asset_of(path: str) -> str:
+    return path.replace("/", "__")
+
+
+@pytest.fixture
+def engine(build, app, monkeypatch):
+    """A repository whose lock pins an engine, a stand-in release of ENGINE_BLOBS, and a list of what was fetched."""
+    root, cache, deps = app
+    (root / "tools").mkdir(exist_ok=True)
+    (root / "tools" / "sdk.lock").write_text(f"app flutter-engine {ENGINE_HASH} any - -\n", encoding="utf-8")
+    ctx_for(build, root, CFG + ENGINE_CFG)
+    manifest = ["# release", "# path\tsha256\tsize\tasset"]
+    manifest += [f"{p}\t{build.sha256(b)}\t{len(b)}\t{asset_of(p)}" for p, b in sorted(ENGINE_BLOBS.items())]
+    base = f"https://releases.test/engine-{ENGINE_HASH}"
+    served = {f"{base}/MANIFEST.txt": ("\n".join(manifest) + "\n").encode()}
+    served.update({f"{base}/{asset_of(p)}": b for p, b in ENGINE_BLOBS.items()})
+    asked: list[str] = []
+    monkeypatch.setattr(build, "fetch", lambda url: asked.append(url) or served[url])
+    return root, cache, deps, asked, served
+
+
+def mirror_of(deps: Path) -> Path:
+    return deps / "engine" / ENGINE_HASH
+
+
+def test_sync_mirrors_every_file_of_the_pinned_engines_release_and_records_them(build, engine, capsys):
+    root, cache, deps, asked, _ = engine
+    assert sync(build, root, cache, deps) == 0
+    mirror = mirror_of(deps)
+    assert {p.name for p in mirror.iterdir()} == {"MANIFEST.txt", *map(asset_of, ENGINE_BLOBS)}
+    for path, body in ENGINE_BLOBS.items():
+        assert (mirror / asset_of(path)).read_bytes() == body
+    entries = build.engine_manifest((mirror / "MANIFEST.txt").read_text())
+    assert set(entries) == set(ENGINE_BLOBS), "the install reads the same MANIFEST.txt the release has"
+    recorded = json.loads((deps / "manifest.json").read_text())["engine"]
+    assert recorded["engine"] == ENGINE_HASH and recorded["folder"] == f"engine/{ENGINE_HASH}"
+    assert sorted(f["path"] for f in recorded["files"]) == sorted(ENGINE_BLOBS) and sum(f["bytes"] for f in recorded["files"]) == sum(map(len, ENGINE_BLOBS.values()))
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 0
+    asked.clear()
+    assert sync(build, root, cache, deps) == 0
+    assert asked == [f"https://releases.test/engine-{ENGINE_HASH}/MANIFEST.txt"], "a file there with its hash is not fetched again"
+
+
+def test_include_keeps_the_files_of_some_platforms_and_a_changed_pin_replaces_the_engine(build, engine):
+    root, cache, deps, _, _ = engine
+    ctx_for(build, root, CFG + ENGINE_CFG + 'include = ["*/windows-x64/*", "*.json"]\n')
+    assert sync(build, root, cache, deps) == 0
+    assert {p.name for p in mirror_of(deps).iterdir()} == {"MANIFEST.txt", asset_of("flutter_infra_release/flutter/e/windows-x64/artifacts.zip"), asset_of("flutter_infra_release/flutter/e/engine_stamp.json")}
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 0
+    stale = deps / "engine" / ("0" * 40)
+    stale.mkdir()
+    (stale / "old.zip").write_bytes(b"x")
+    assert sync(build, root, cache, deps) == 0
+    assert not stale.exists() and mirror_of(deps).is_dir(), "one engine at a time"
+
+
+def test_an_asset_that_is_not_what_the_manifest_says_is_refused_and_not_kept(build, engine, monkeypatch, capsys):
+    root, cache, deps, _, served = engine
+    key = f"https://releases.test/engine-{ENGINE_HASH}/{asset_of('flutter_infra_release/flutter/e/dart-sdk-linux-x64.zip')}"
+    served[key] = FLAGGED["zip"] + b"other"
+    assert sync(build, root, cache, deps) == 1
+    assert "refused https://releases.test/engine-" in capsys.readouterr().err
+    assert not (mirror_of(deps) / asset_of("flutter_infra_release/flutter/e/dart-sdk-linux-x64.zip")).exists()
+
+
+def test_an_archive_is_carried_only_where_allow_says(build, engine, capsys):
+    root, cache, deps, _, _ = engine
+    ctx_for(build, root, CFG + ENGINE_CFG.replace('[deps]\nallow = ["engine/*:zip", "engine/*:gzip"]\n', "[deps]\n"))
+    assert sync(build, root, cache, deps) == 1
+    err = capsys.readouterr().err
+    assert "zip, which the scanner would refuse" in err and "engine/*:zip" in err
+
+
+def test_a_release_with_no_row_or_no_address_is_named(build, engine, capsys):
+    root, cache, deps, _, _ = engine
+    ctx_for(build, root, CFG + '[deps.engine]\nfolder = "engine"\n')
+    assert sync(build, root, cache, deps) == 1
+    assert "[flutter] engine_release names the release to mirror" in capsys.readouterr().err
+    (root / "tools" / "sdk.lock").write_text("app other 1 any - -\n", encoding="utf-8")
+    assert sync(build, root, cache, deps) == 1
+    assert "has no `app flutter-engine` row" in capsys.readouterr().err
+
+
+def test_check_names_a_missing_changed_unlisted_or_unmirrored_engine_file(build, engine, capsys):
+    root, cache, deps, _, _ = engine
+    check = ["--root", str(root), "deps", "check", "--deps", str(deps)]
+    assert sync(build, root, cache, deps) == 0
+    mirror = mirror_of(deps)
+    (mirror / asset_of("flutter_infra_release/flutter/e/dart-sdk-linux-x64.zip")).write_bytes(b"changed")
+    (mirror / asset_of("flutter_infra_release/gradle-wrapper/g/gradle-wrapper.tgz")).unlink()
+    (mirror / "extra.zip").write_bytes(b"x")
+    capsys.readouterr()
+    assert build.main(check) == 1
+    err = capsys.readouterr().err
+    assert f"engine/{ENGINE_HASH}/flutter_infra_release__flutter__e__dart-sdk-linux-x64.zip: SHA-256 is not the manifest's" in err
+    assert "gradle-wrapper.tgz: missing" in err and f"engine/{ENGINE_HASH}/extra.zip: not in engine/{ENGINE_HASH}/MANIFEST.txt" in err
+    assert build.main([*check, "--quick"]) == 1
+    assert "SHA-256" not in capsys.readouterr().err, "the quick check reads no file"
+    shutil.rmtree(mirror)
+    assert build.main(check) == 1
+    assert "MANIFEST.txt: missing, the engine eeeeeeeeeeee is not mirrored" in capsys.readouterr().err
+
+
+def test_a_mirror_of_another_engine_does_not_cover_the_pinned_one(build, engine, capsys):
+    root, cache, deps, _, _ = engine
+    assert sync(build, root, cache, deps) == 0
+    (root / "tools" / "sdk.lock").write_text(f"app flutter-engine {'f' * 40} any - -\n", encoding="utf-8")
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps), "--quick"]) == 1
+    assert f"engine/{'f' * 40}/MANIFEST.txt: missing" in capsys.readouterr().err
+
+
+def test_a_branch_commit_with_the_mirror_passes_the_ref_check_and_its_archives_need_allow(build, engine, capsys):
+    from conftest import git
+
+    root, cache, deps, _, _ = engine
+    init_repo(deps)
+    assert sync(build, root, cache, deps) == 0
+    commit = commit_all(deps)
+    git(root, "fetch", "-q", str(deps), "HEAD")
+    assert build.main(["--root", str(root), "deps", "check", "--ref", commit]) == 0
+    ctx_for(build, root, CFG + ENGINE_CFG.replace('[deps]\nallow = ["engine/*:zip", "engine/*:gzip"]\n', "[deps]\n"))
+    assert build.main(["--root", str(root), "deps", "check", "--ref", commit]) == 1
+    assert "dart-sdk-linux-x64.zip: zip" in capsys.readouterr().err
+
+
+def test_the_local_release_is_read_as_the_tree_with_no_network(build, engine, tmp_path, monkeypatch):
+    root, cache, deps, _, _ = engine
+    assert sync(build, root, cache, deps) == 0
+    monkeypatch.setattr(build, "fetch", lambda url: (_ for _ in ()).throw(AssertionError(f"network: {url}")))
+    tree = tmp_path / "tree"
+    assert build.fetch_engine_tree(mirror_of(deps), tree) == len(ENGINE_BLOBS)
+    for path, body in ENGINE_BLOBS.items():
+        assert (tree / path).read_bytes() == body
+    assert build.fetch_engine_tree(mirror_of(deps), tree) == 0
+    (mirror_of(deps) / asset_of("flutter_infra_release/flutter/e/engine_stamp.json")).write_bytes(b"{}")
+    (tree / "flutter_infra_release/flutter/e/engine_stamp.json").unlink()
+    with pytest.raises(build.Problem, match="refused"):
+        build.fetch_engine_tree(mirror_of(deps), tree)
