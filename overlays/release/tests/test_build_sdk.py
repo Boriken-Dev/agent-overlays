@@ -1227,7 +1227,47 @@ def test_an_image_is_for_linux_and_another_platform_is_told_so_unless_a_release_
         root, _, asked, runs, _ = flutter_setup(build, tmp_path, machine, monkeypatch, release="", extra_cfg=image_cfg(reg))
         argv = ["--root", str(root), "sdk", "install", "--platform", "windows-x64", "--prefix", str(tmp_path / "sdk")]
         assert build.main(argv) == 1
-        assert "engine_image holds Linux binaries and this is windows-x64" in capsys.readouterr().err
+        assert "engine_image names no image for windows-x64" in capsys.readouterr().err
         assert runs == [] and not any(path == f"/v2/{org/flutter}/manifests/latest" for path, _ in reg.requests)
     finally:
         reg.close()
+
+
+def install_for(build, root, prefix, plat, *extra) -> int:
+    return build.main(["--root", str(root), "sdk", "install", "--platform", plat, "--groups", "app", "--prefix", str(prefix), *extra])
+
+
+def test_each_platform_takes_its_own_image_path_and_oci_platform_from_the_tables(build, tmp_path, machine, monkeypatch, capsys):
+    cfg = (
+        'engine_image = { windows-x64 = "reg.test/org/flutter-windows:t", linux-x64 = "reg.test/org/flutter-web:t", linux-arm64 = "reg.test/org/flutter-web:t" }\n'
+        'engine_image_path = { windows-x64 = "sdks/flutter/bin/cache", linux-x64 = "home/f/flutter/bin/cache" }\n'
+    )
+    root, _, asked, runs, _ = flutter_setup(build, tmp_path, machine, monkeypatch, release="", extra_cfg=cfg)
+    pulls: list[tuple] = []
+
+    def fake_pull(ref, out, platform_name=None, paths=None, insecure=False, report=print):
+        pulls.append((ref, platform_name, paths))
+        raise build.Problem("stop here")
+
+    monkeypatch.setattr(build, "oci_pull", fake_pull)
+    for plat in ("windows-x64", "linux-x64", "linux-arm64"):
+        assert install_for(build, root, tmp_path / plat, plat) == 1
+    assert pulls == [
+        ("reg.test/org/flutter-windows:t", "windows/amd64", ["sdks/flutter/bin/cache"]),
+        ("reg.test/org/flutter-web:t", "linux/amd64", ["home/f/flutter/bin/cache"]),
+        ("reg.test/org/flutter-web:t", "linux/arm64", ["bin/cache"]),
+    ], "a platform with no path of its own gets the default"
+    assert runs == [] and not any("googleapis" in u for u in asked)
+
+
+def test_a_platform_with_no_image_is_named_and_a_plain_string_is_for_every_linux(build, tmp_path, machine, monkeypatch, capsys):
+    cfg = 'engine_image = { windows-x64 = "reg.test/org/flutter-windows:t" }\n'
+    root, _, _, runs, _ = flutter_setup(build, tmp_path, machine, monkeypatch, release="", extra_cfg=cfg)
+    assert install_for(build, root, tmp_path / "sdk", "windows-arm64") == 1
+    assert "engine_image names no image for windows-arm64" in capsys.readouterr().err and runs == []
+    pulls: list[tuple] = []
+    monkeypatch.setattr(build, "oci_pull", lambda ref, out, platform_name=None, paths=None, **k: pulls.append((ref, platform_name)) or (_ for _ in ()).throw(build.Problem("stop")))
+    root2, _, _, _, _ = flutter_setup(build, tmp_path / "two", machine, monkeypatch, release="", extra_cfg='engine_image = "reg.test/o/i:t"\n')
+    for plat in ("linux-x64", "linux-arm64"):
+        assert install_for(build, root2, tmp_path / "two" / plat, plat) == 1
+    assert pulls == [("reg.test/o/i:t", "linux/amd64"), ("reg.test/o/i:t", "linux/arm64")]

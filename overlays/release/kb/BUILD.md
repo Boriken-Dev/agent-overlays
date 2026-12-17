@@ -174,8 +174,12 @@ A section the configuration leaves out is off.
   this machine's architecture) picks the image of an index. When the stamp `bin/cache/engine.stamp` or a `precache`
   platform's folder is missing, build.py runs the `oci pull` below for that folder and copies it into the checkout's
   `bin/cache`: no `flutter precache` runs, the address flutter is given holds nothing, and an image that lacks a platform's
-  files stops the install naming them. An image holds Linux binaries, so it serves the `linux-*` platforms; on another one the install
-  stops saying so unless `engine_release` is named, which is then used. `engine_image` wins when both are set on Linux.
+  files stops the install naming them. An image holds the binaries of one platform, so `engine_image` is either a string, which
+  serves every `linux-*` platform, or a table by platform (`engine_image = { windows-x64 = "...", linux-x64 = "...",
+  linux-arm64 = "..." }`), and `engine_image_path` likewise (a string, or a table; a platform with no path takes `bin/cache`).
+  The OS/ARCH taken from the image's index is the install platform's (`windows-x64` is `windows/amd64`) unless
+  `engine_image_platform` says otherwise. A platform with no image stops the install naming it (there is no Windows image
+  for ARM64, for example) unless `engine_release` is named, which is then used. `engine_image` wins when both apply.
 - `engine_release` is the older, explicit alternative to an image and is no longer how a repository should get the engine:
   the URL of a plain directory of the engine's release,
   with `{engine}` replaced by the `engine_item` row's version (`https://github.com/OWNER/flutter/releases/download/engine-{engine}`):
@@ -198,7 +202,12 @@ A section the configuration leaves out is off.
   `--platform` (default: linux and this machine's architecture); the config and each layer are fetched by digest and every
   blob's SHA-256 is checked before it is read (a manifest named by digest is checked against its bytes). Layers are applied
   in order, gzip or plain tar, with whiteouts (`.wh.NAME`) and opaque directories (`.wh..wh..opq`) removing what lower layers
-  wrote; a zstd layer is refused saying so. Only the `--path`s (files or folders, as paths in the image; none: all of it) are
+  wrote; a zstd layer is refused saying so. A Windows image (its config says `os` is `windows`) is read the way Windows
+  containers store files: only the members under `Files/` are files, and the prefix is removed (`Files/Users/x` is `Users/x`);
+  `Hives/` and anything else is ignored. A layer that is foreign or non-distributable (a media type with `foreign` or
+  `nondistributable`, or a descriptor with `urls`) is held at another address: it is skipped with a note and never
+  fetched. For `windows` the third part of `--platform` is an `os.version` prefix (`windows/amd64/10.0.20348`), and with
+  none the index entry with the highest `os.version` is taken. Only the `--path`s (files or folders, as paths in the image; none: all of it) are
   written, each at its own path below DIR, and nothing outside DIR: a member that climbs out, a link that leaves, or a path
   through such a link is refused. Where a system cannot make a symbolic link it is reported and left out. A login comes from
   `BUILD_OCI_USER` and `BUILD_OCI_PASSWORD`, else the registry's entry (`auths`, `auth` base64 of `user:password`) in

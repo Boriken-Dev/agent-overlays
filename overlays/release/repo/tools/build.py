@@ -118,7 +118,7 @@ REQUIRED = object()
 
 
 class Key(NamedTuple):
-    """One build.cfg key. `kind` is str, int, bool, strs (list of strings), map (string to string),
+    """One build.cfg key. `kind` is str, int, bool, strs (list of strings), map (string to string), strmap (a string or a map),
     table (fixed keys) or tables (a list of tables with fixed keys)."""
 
     kind: str
@@ -180,8 +180,10 @@ def _check(value: Any, key: Key, path: str, errors: list[str]) -> Any:
         return value
     if kind == "strs" and isinstance(value, list) and all(isinstance(v, str) for v in value):
         return list(value)
-    if kind == "map" and isinstance(value, dict) and all(isinstance(v, str) for v in value.values()):
+    if kind in ("map", "strmap") and isinstance(value, dict) and all(isinstance(v, str) for v in value.values()):
         return dict(value)
+    if kind == "strmap" and isinstance(value, str):
+        return value
     if kind == "table" and isinstance(value, dict):
         return _check_table(value, key.keys or {}, path, errors)
     if kind == "tables" and isinstance(value, list) and all(isinstance(v, dict) for v in value):
@@ -2388,9 +2390,9 @@ SCHEMA["flutter"] = Key(
         "dart_item": Key("str", "app dart", "The lock row naming the Dart version."),
         "commit_items": Key("strs", [], "Lock rows (`GROUP NAME`) whose VERSION `precache-check` accepts as the checkout's commit (the mirror's and the upstream commit it mirrors). Empty: the commit is not checked."),
         "sdk_item": Key("str", "", "The git row (`GROUP NAME`) that is the Flutter SDK: `sdk install` checks it out on `branch` with its tags and precaches it."),
-        "engine_image": Key("str", "", "Where `sdk install` takes the engine's cache from: an image reference (`REGISTRY/NAME:TAG` or `@sha256:...`, any registry that speaks the OCI distribution protocol) whose file system holds a precached Flutter SDK. Its `engine_image_path` is pulled (`oci pull`) into the checkout's bin/cache; nothing is fetched from Flutter's storage."),
-        "engine_image_path": Key("str", "bin/cache", "The folder of the image that holds the Flutter SDK's cache, as a path in the image (for example opt/flutter/bin/cache)."),
-        "engine_image_platform": Key("str", "", "OS/ARCH of the image to take from an index; empty: linux and this machine's architecture."),
+        "engine_image": Key("strmap", "", "Where `sdk install` takes the engine's cache from: an image reference (`REGISTRY/NAME:TAG` or `@sha256:...`, any registry that speaks the OCI distribution protocol) whose file system holds a precached Flutter SDK, for every Linux platform; or a table of images by platform (`windows-x64`, `linux-x64`, `linux-arm64`, ...), a platform with no entry having none. Its `engine_image_path` is pulled (`oci pull`) into the checkout's bin/cache; nothing is fetched from Flutter's storage."),
+        "engine_image_path": Key("strmap", "bin/cache", "The folder of the image that holds the Flutter SDK's cache, as a path in the image (for example opt/flutter/bin/cache): one string, or a table by platform as for `engine_image`. A Windows image's paths are those of its file system without the `Files/` prefix its layers carry."),
+        "engine_image_platform": Key("str", "", "OS/ARCH of the image to take from an index; empty: the install platform's (`windows/amd64` for windows-x64, `linux/arm64` for linux-arm64)."),
         "engine_release": Key("str", "", "Only when `engine_image` is empty: the URL of a plain directory holding MANIFEST.txt and the assets of the engine's release, `{engine}` being the engine_item row's version, which is fetched over HTTP instead. Empty: no precache; nothing falls back to Google's storage. Not the usual way: prefer `engine_image`, which names no host's API."),
         "precache": Key("strs", ["web"], "The platforms `sdk install` precaches (`flutter precache --P`) and holds the checkout to: web, windows, linux, macos."),
         "branch": Key("str", "main", "The branch the SDK's clone is checked out on (Flutter names its channel from it)."),
@@ -4168,19 +4170,39 @@ class OciClient:
         return size
 
 
+def oci_version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", version))
+
+
 def oci_pick(index: dict, wanted: str, name: str) -> str:
-    """The digest of the manifest of an image index for OS/ARCH[/VARIANT]."""
+    """The digest of the manifest of an image index for OS/ARCH[/VARIANT], read from each entry's `os`, `architecture` and `variant`.
+
+    For `windows` the third part is an `os.version` prefix instead (`windows/amd64/10.0.20348`); with none, the entry with the
+    highest `os.version` is taken, since a Windows layer holds the same files whatever the build it was made for.
+    """
     parts = wanted.split("/")
     if len(parts) not in (2, 3) or not all(parts):
         raise Usage(f"--platform {wanted!r} is not OS/ARCH or OS/ARCH/VARIANT")
-    seen = []
+    seen, matches = [], []
     for entry in index.get("manifests", []):
         found = entry.get("platform") or {}
-        label = "/".join(p for p in (found.get("os"), found.get("architecture"), found.get("variant")) if p)
+        version = found.get("os.version", "")
+        label = "/".join(p for p in (found.get("os"), found.get("architecture"), found.get("variant") or version) if p)
         seen.append(label or "?")
-        if found.get("os") == parts[0] and found.get("architecture") == parts[1] and (len(parts) == 2 or found.get("variant") == parts[2]):
-            return entry["digest"]
-    raise Problem(f"{name} has no image for {wanted}; it has {', '.join(seen) or 'none'}")
+        if found.get("os") != parts[0] or found.get("architecture") != parts[1]:
+            continue
+        if len(parts) == 3 and not (found.get("variant") == parts[2] or (parts[0] == "windows" and version.startswith(parts[2]))):
+            continue
+        matches.append((oci_version_key(version), entry["digest"]))
+    if not matches:
+        raise Problem(f"{name} has no image for {wanted}; it has {', '.join(seen) or 'none'}")
+    return max(matches, key=lambda m: m[0])[1]
+
+
+def oci_foreign(layer: dict) -> bool:
+    """A layer the registry does not hold: a foreign or non-distributable media type, or a descriptor with `urls`."""
+    media = layer.get("mediaType", "")
+    return "foreign" in media or "nondistributable" in media or bool(layer.get("urls"))
 
 
 def oci_layer_kind(media_type: str, head: bytes) -> str:
@@ -4189,8 +4211,6 @@ def oci_layer_kind(media_type: str, head: bytes) -> str:
         raise Problem("a layer is compressed with zstd, which this tool cannot read (standard library only); pull an image whose layers are gzip")
     if head.startswith(b"\x1f\x8b"):
         return "gzip"
-    if "foreign" in media_type or "nondistributable" in media_type:
-        raise Problem(f"layer type {media_type} is fetched from another address, which this tool does not follow")
     return "tar"
 
 
@@ -4210,7 +4230,12 @@ def oci_remove(target: Path) -> None:
         shutil.rmtree(target)
 
 
-def oci_apply_layer(archive: Path, dest: Path, chosen: list[str], notes: list[str]) -> int:
+def oci_windows_name(name: str) -> str | None:
+    """A member of a Windows container layer as a path of the image's file system: what is under `Files/`; `Hives/` and the rest are not files."""
+    return name[len("Files/"):] if name.startswith("Files/") else None
+
+
+def oci_apply_layer(archive: Path, dest: Path, chosen: list[str], notes: list[str], windows: bool = False) -> int:
     """Applies one layer below DEST for the chosen paths: whiteouts remove what lower layers wrote, then the members are written.
 
     Returns the number of files written. Nothing is written outside DEST: a name that climbs out is refused, and a path
@@ -4222,6 +4247,11 @@ def oci_apply_layer(archive: Path, dest: Path, chosen: list[str], notes: list[st
             name = posixpath.normpath(member.name.replace("\\", "/")).lstrip("/")
             if name == ".." or name.startswith("../") or re.match(r"^[A-Za-z]:", name):
                 raise Problem(f"layer member {member.name!r} leaves the destination")
+            if windows:
+                inner = oci_windows_name(name)
+                if inner is None:
+                    continue
+                name = posixpath.normpath(inner)
             names.append(name)
     whiteouts, opaque = [], []
     for name in names:
@@ -4243,6 +4273,11 @@ def oci_apply_layer(archive: Path, dest: Path, chosen: list[str], notes: list[st
     with tarfile.open(archive, "r:*") as tar:
         for member in tar:
             name = posixpath.normpath(member.name.replace("\\", "/")).lstrip("/")
+            if windows:
+                inner = oci_windows_name(name)
+                if inner is None:
+                    continue
+                name = posixpath.normpath(inner)
             if name in ("", ".") or posixpath.basename(name).startswith(".wh.") or not oci_selected(name, chosen):
                 continue
             target = dest / name
@@ -4275,7 +4310,10 @@ def oci_apply_layer(archive: Path, dest: Path, chosen: list[str], notes: list[st
                 else:
                     written += 1
             elif member.islnk():
-                source_path = dest / posixpath.normpath(member.linkname.replace("\\", "/")).lstrip("/")
+                target_name = posixpath.normpath(member.linkname.replace("\\", "/")).lstrip("/")
+                if windows:
+                    target_name = oci_windows_name(target_name) or target_name
+                source_path = dest / target_name
                 if not oci_inside(dest, source_path) or not source_path.is_file():
                     raise Problem(f"layer hard link {member.name!r} names {member.linkname!r}, which was not extracted; name its folder in --path too")
                 shutil.copyfile(source_path, target)
@@ -4321,17 +4359,23 @@ def oci_pull(text: str, out: Path, platform_name: str | None = None, paths: list
         out.mkdir(parents=True, exist_ok=True)
         notes: list[str] = []
         written = 0
+        windows = info.get("os") == "windows"
+        skipped = 0
         for number, layer in enumerate(layers, 1):
             digest = layer.get("digest", "")
+            if oci_foreign(layer):
+                skipped += 1
+                notes.append(f"layer {number}/{len(layers)} {digest[:19]} is {layer.get('mediaType', 'a layer')} held at another address: skipped, not fetched")
+                continue
             size = client.blob(digest, one)
             with one.open("rb") as handle:
                 head = handle.read(8)
             kind = oci_layer_kind(layer.get("mediaType", ""), head)
             report(f"oci pull {shown}: layer {number}/{len(layers)} {digest[:19]} ({size} bytes, {kind})")
-            written += oci_apply_layer(one, out, chosen, notes)
+            written += oci_apply_layer(one, out, chosen, notes, windows)
     for note in notes:
         report(f"oci pull {shown}: {note}")
-    return {"image": shown, "platform": wanted, "layers": len(layers), "files": written, "config": info}
+    return {"image": shown, "platform": wanted, "layers": len(layers), "skipped": skipped, "files": written, "config": info}
 
 
 def oci_command(ctx: Ctx, args: argparse.Namespace) -> int:
@@ -4745,19 +4789,39 @@ class Installer:
         run_tool(command, env, directory)
         stamp.write_bytes((flutter_tool_stamp(directory, self.windows, tool_args) + ("\r\n" if self.windows else "\n")).encode("utf-8"))
 
-    def engine_from_image(self, directory: Path) -> None:
-        """Pulls `[flutter] engine_image_path` of the image into the checkout's bin/cache."""
+    def engine_image(self) -> tuple[str, str, str] | None:
+        """(image, path in it, OS/ARCH) of the engine cache for this platform, or None when `[flutter] engine_image` names none.
+
+        A string is for every Linux platform; a table names an image for each platform (`windows-x64`, `linux-arm64`, ...).
+        `engine_image_path` is a string for all or a table by platform (default `bin/cache`).
+        """
         cfg = self.ctx.cfg.flutter
+        image = cfg.engine_image
+        if isinstance(image, str):
+            image = image if self.plat.startswith("linux") else ""
+        else:
+            image = image.get(self.plat, "")
+        if not image:
+            return None
+        path = cfg.engine_image_path
+        path = path if isinstance(path, str) else path.get(self.plat, "")
+        arch = "amd64" if self.plat.endswith("x64") else self.plat.split("-", 1)[1]
+        return image, path or "bin/cache", cfg.engine_image_platform or f"{self.plat.split('-', 1)[0] if not self.plat.startswith('macos') else 'darwin'}/{arch}"
+
+    def engine_from_image(self, directory: Path) -> None:
+        """Pulls the engine cache folder of this platform's image into the checkout's bin/cache."""
+        chosen = self.engine_image()
+        assert chosen is not None
+        image, path, wanted = chosen
         pulled = self.prefix / "flutter-image"
         shutil.rmtree(pulled, ignore_errors=True)
-        arch = "amd64" if self.plat.endswith("x64") else self.plat.split("-", 1)[1]
-        oci_pull(cfg.engine_image, pulled, cfg.engine_image_platform or f"linux/{arch}", [cfg.engine_image_path], report=lambda line: self.report("flutter precache", line))
-        source = pulled / cfg.engine_image_path.strip("/")
+        oci_pull(image, pulled, wanted, [path], report=lambda line: self.report("flutter precache", line))
+        source = pulled / path.strip("/")
         if not source.is_dir():
-            raise Problem(f"the image {cfg.engine_image} has no folder {cfg.engine_image_path}")
+            raise Problem(f"the image {image} has no folder {path}")
         shutil.copytree(source, directory / "bin" / "cache", dirs_exist_ok=True, symlinks=True)
         shutil.rmtree(pulled, ignore_errors=True)
-        self.report("flutter precache", f"cache copied from {cfg.engine_image}")
+        self.report("flutter precache", f"cache copied from {image}")
 
     def engine_mirror(self, engine: str) -> Path | None:
         """The deps checkout's copy of the engine's release (`[deps.engine]`), which the precache reads with no network; None when there is none."""
@@ -4802,9 +4866,9 @@ class Installer:
         if engine is None:
             raise Problem(f"[flutter] engine_item names no `{cfg.engine_item}` row to fill {{engine}} in engine_release with")
         base = cfg.engine_release.replace("{engine}", engine)
-        use_image = bool(cfg.engine_image) and self.plat.startswith("linux")
+        use_image = self.engine_image() is not None
         if cfg.engine_image and not use_image and not cfg.engine_release:
-            raise Problem(f"[flutter] engine_image holds Linux binaries and this is {self.plat}; install in a Linux container, or name an engine_release for this platform")
+            raise Problem(f"[flutter] engine_image names no image for {self.plat} (a plain string is for the Linux platforms; a table names each platform); name one, or an engine_release")
         mirror = None if use_image else self.engine_mirror(engine)
         tree = self.prefix / "flutter-artifacts"
         if use_image:
@@ -4814,7 +4878,9 @@ class Installer:
                 self.engine_from_image(directory)
                 missing = precache_missing(directory, self.precache, arch, engine)
                 if missing:
-                    raise Problem(f"the image {cfg.engine_image} holds no cache for " + ", ".join(f"{k} ({v})" for k, v in missing.items()) + f" at {cfg.engine_image_path}")
+                    where = self.engine_image()
+                    assert where is not None
+                    raise Problem(f"the image {where[0]} holds no cache for " + ", ".join(f"{k} ({v})" for k, v in missing.items()) + f" at {where[1]}")
         # Fetching the release is needed only for the commands that read its storage: a checkout whose Dart SDK is
         # in place and whose engine files are all there needs none to build the tool.
         elif missing or not self.flutter_dart_ready(directory):

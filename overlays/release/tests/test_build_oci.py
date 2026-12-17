@@ -76,7 +76,8 @@ LAYER_TWO = make_tar(
 class Registry:
     """A registry on 127.0.0.1: an index of two platforms, a token endpoint and the blobs; `requests` records each path asked."""
 
-    def __init__(self, layers: dict[str, tuple[bytes, str]] | None = None, auth: str = "bearer", arch: str = "amd64") -> None:
+    def __init__(self, layers: dict[str, tuple] | None = None, auth: str = "bearer", platforms: list[dict] | None = None) -> None:
+        """LAYERS are (bytes, media type[, extra descriptor fields]); a platform of PLATFORMS may carry its own `_layers`."""
         self.blobs: dict[str, bytes] = {}
         self.requests: list[tuple[str, str]] = []
         self.token_requests: list[dict] = []
@@ -84,13 +85,18 @@ class Registry:
         layers = layers or {"one": (LAYER_ONE, "application/vnd.oci.image.layer.v1.tar+gzip"), "two": (LAYER_TWO, "application/vnd.oci.image.layer.v1.tar")}
         self.manifests: dict[str, tuple[bytes, str]] = {}
         self.images: dict[str, str] = {}
-        for architecture in ("amd64", "arm64"):
-            config = json.dumps({"os": "linux", "architecture": architecture}).encode()
+        platforms = [dict(p) for p in platforms or [{"os": "linux", "architecture": a} for a in ("amd64", "arm64")]]
+        listed = []
+        for platform in platforms:
+            own = platform.pop("_layers", layers)
+            config = json.dumps({"os": platform["os"], "architecture": platform["architecture"]}).encode()
+            architecture = platform.get("os.version") or platform["architecture"]
+            listed.append((architecture, platform))
             self.blobs[digest_of(config)] = config
             entries = []
-            for body, media in layers.values():
+            for body, media, *extra in own.values():
                 self.blobs[digest_of(body)] = body
-                entries.append({"mediaType": media, "digest": digest_of(body), "size": len(body)})
+                entries.append({"mediaType": media, "digest": digest_of(body), "size": len(body), **(extra[0] if extra else {})})
             image = json.dumps(
                 {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": digest_of(config), "size": len(config)}, "layers": entries}
             ).encode()
@@ -101,8 +107,8 @@ class Registry:
                 "schemaVersion": 2,
                 "mediaType": "application/vnd.oci.image.index.v1+json",
                 "manifests": [
-                    {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": self.images[a], "size": 1, "platform": {"os": "linux", "architecture": a}}
-                    for a in ("amd64", "arm64")
+                    {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": self.images[a], "size": 1, "platform": platform}
+                    for a, platform in listed
                 ],
             }
         ).encode()
@@ -383,3 +389,91 @@ def test_the_command_runs_from_any_folder_with_no_container_tool_on_path(registr
     assert (out / "opt" / "flutter" / "bin" / "cache" / "engine.stamp").read_bytes() == b"abc\n"
     assert "ok: 1 files from 2 layers" in done.stdout
     assert not (elsewhere / "tools").exists(), "no repository configuration is read or made"
+
+
+# --- Windows images and layers a registry does not hold -------------------------------------------------------------------
+
+WINDOWS_LAYER = make_tar(
+    [
+        ("Files/", None, "dir"),
+        ("Files/sdks/flutter/bin/cache/engine.stamp", b"win-stamp\n", "file"),
+        ("Files/sdks/flutter/bin/cache/dart-sdk/bin/dart.exe", b"DART.EXE", "file"),
+        ("Files/sdks/flutter/README", b"readme", "file"),
+        ("Files/Windows/System32/other.dll", b"not wanted", "file"),
+        ("Hives/Software_Delta", b"registry hive", "file"),
+        ("Hives/", None, "dir"),
+        ("UtilityVM/Files/x", b"ignored", "file"),
+    ],
+    compress=True,
+)
+WINDOWS_LAYER_TWO = make_tar(
+    [
+        ("Files/sdks/flutter/bin/cache/engine.stamp", b"win-stamp-2\n", "file"),
+        ("Files/sdks/flutter/bin/cache/.wh.dart-sdk", b"", "file"),
+    ],
+    compress=True,
+)
+GZIP = "application/vnd.docker.image.rootfs.diff.tar.gzip"
+
+
+def test_a_windows_images_files_are_those_under_files_and_hives_are_not_files(build, registry, tmp_path):
+    reg = registry(
+        layers={"w": (WINDOWS_LAYER, GZIP)},
+        platforms=[{"os": "windows", "architecture": "amd64", "os.version": "10.0.20348.1"}, {"os": "linux", "architecture": "amd64"}],
+    )
+    out = tmp_path / "out"
+    result = build.oci_pull(f"{reg.ref}:latest", out, "windows/amd64", ["sdks/flutter/bin/cache"], report=lambda line: None)
+    assert tree(out) == {"sdks/flutter/bin/cache/engine.stamp": b"win-stamp\n", "sdks/flutter/bin/cache/dart-sdk/bin/dart.exe": b"DART.EXE"}
+    everything = tmp_path / "all"
+    build.oci_pull(f"{reg.ref}:latest", everything, "windows/amd64", report=lambda line: None)
+    assert sorted(tree(everything)) == ["Windows/System32/other.dll", "sdks/flutter/README", "sdks/flutter/bin/cache/dart-sdk/bin/dart.exe", "sdks/flutter/bin/cache/engine.stamp"]
+    assert not (everything / "Hives").exists() and not (everything / "UtilityVM").exists() and result["layers"] == 1
+
+
+def test_a_later_windows_layer_replaces_and_whites_out_what_an_earlier_one_wrote(build, registry, tmp_path):
+    reg = registry(
+        layers={"a": (WINDOWS_LAYER, GZIP), "b": (WINDOWS_LAYER_TWO, GZIP)},
+        platforms=[{"os": "windows", "architecture": "amd64", "os.version": "10.0.20348.1"}],
+    )
+    build.oci_pull(f"{reg.ref}:latest", tmp_path / "out", "windows/amd64", ["sdks/flutter/bin/cache"], report=lambda line: None)
+    assert tree(tmp_path / "out") == {"sdks/flutter/bin/cache/engine.stamp": b"win-stamp-2\n"}
+
+
+def test_the_windows_image_is_chosen_by_os_architecture_and_os_version(build, registry, tmp_path):
+    old = {"o": (make_tar([("Files/v.txt", b"old", "file")], compress=True), GZIP)}
+    new = {"n": (make_tar([("Files/v.txt", b"new", "file")], compress=True), GZIP)}
+    reg = registry(
+        platforms=[
+            {"os": "windows", "architecture": "amd64", "os.version": "10.0.17763.5000", "_layers": old},
+            {"os": "windows", "architecture": "amd64", "os.version": "10.0.20348.2113", "_layers": new},
+            {"os": "windows", "architecture": "arm64", "os.version": "10.0.99999.1", "_layers": old},
+        ]
+    )
+    build.oci_pull(f"{reg.ref}:latest", tmp_path / "highest", "windows/amd64", report=lambda line: None)
+    assert (tmp_path / "highest" / "v.txt").read_bytes() == b"new", "the highest os.version when none is named"
+    build.oci_pull(f"{reg.ref}:latest", tmp_path / "named", "windows/amd64/10.0.17763", report=lambda line: None)
+    assert (tmp_path / "named" / "v.txt").read_bytes() == b"old"
+    with pytest.raises(build.Problem, match="no image for windows/amd64/10.0.9; it has windows/amd64/10.0.17763.5000"):
+        build.oci_pull(f"{reg.ref}:latest", tmp_path / "none", "windows/amd64/10.0.9", report=lambda line: None)
+    with pytest.raises(build.Problem, match="no image for linux/amd64"):
+        build.oci_pull(f"{reg.ref}:latest", tmp_path / "linux", "linux/amd64", report=lambda line: None)
+
+
+@pytest.mark.parametrize(
+    "layer",
+    [
+        (b"x", "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip"),
+        (b"y", "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip"),
+        (b"z", GZIP, {"urls": ["https://elsewhere.invalid/blob"]}),
+    ],
+)
+def test_a_layer_held_at_another_address_is_skipped_with_a_note_and_never_asked_for(build, registry, tmp_path, layer):
+    reg = registry(
+        layers={"base": layer, "real": (WINDOWS_LAYER, GZIP)},
+        platforms=[{"os": "windows", "architecture": "amd64", "os.version": "10.0.20348.1"}],
+    )
+    said: list[str] = []
+    result = build.oci_pull(f"{reg.ref}:latest", tmp_path / "out", "windows/amd64", ["sdks/flutter/bin/cache/engine.stamp"], report=said.append)
+    assert (tmp_path / "out" / "sdks" / "flutter" / "bin" / "cache" / "engine.stamp").is_file() and result["skipped"] == 1
+    assert any("skipped, not fetched" in line for line in said)
+    assert not any(digest_of(layer[0]) in path for path, _ in reg.requests), "the layer's blob is never requested"
