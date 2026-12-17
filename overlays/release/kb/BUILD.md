@@ -166,9 +166,18 @@ A section the configuration leaves out is off.
   `DEPS/cdn/HOST/PREFIX/PATH` to `DIST/install_dir/PATH` (default `assets/fonts/fallback`), verifying the index's SHA-256,
   and fails naming up to three missing or changed files; it never fetches. Rewriting the index after a Flutter upgrade
   stays the repository's. Without a `host` both commands exit 2 with `[flutter.fonts] host is not set`.
-- `sdk install` precaches the Flutter SDK from the engine's release, never from Google's storage. `[flutter] sdk_item` names
+- `sdk install` takes the Flutter SDK's engine cache from an image, never from Google's storage. `[flutter] sdk_item` names
   the git row that is the SDK: its clone is checked out with `git checkout -B BRANCH COMMIT` (`branch`, default `main`, since
-  Flutter names its channel from it) and its tags are fetched. `engine_release` is the directory of the engine's release,
+  Flutter names its channel from it) and its tags are fetched. `engine_image` names an image (`REGISTRY/NAME:TAG`) whose
+  file system holds a precached Flutter SDK, and `engine_image_path` the folder of its cache in the image (default
+  `bin/cache`; for an image with the SDK at `/opt/flutter`, `opt/flutter/bin/cache`); `engine_image_platform` (empty: linux and
+  this machine's architecture) picks the image of an index. When the stamp `bin/cache/engine.stamp` or a `precache`
+  platform's folder is missing, build.py runs the `oci pull` below for that folder and copies it into the checkout's
+  `bin/cache`: no `flutter precache` runs, the address flutter is given holds nothing, and an image that lacks a platform's
+  files stops the install naming them. An image holds Linux binaries, so it serves the `linux-*` platforms; on another one the install
+  stops saying so unless `engine_release` is named, which is then used. `engine_image` wins when both are set on Linux.
+- `engine_release` is the older, explicit alternative to an image and is no longer how a repository should get the engine:
+  the URL of a plain directory of the engine's release,
   with `{engine}` replaced by the `engine_item` row's version (`https://github.com/OWNER/flutter/releases/download/engine-{engine}`):
   it holds `MANIFEST.txt` (`path TAB sha256 TAB size TAB asset`, `#` comments) and the assets. When the stamp
   `bin/cache/engine.stamp` or a `precache` platform's folder (default `["web"]`) is missing, build.py fetches each asset into
@@ -177,9 +186,31 @@ A section the configuration leaves out is off.
   --no-cli-animations`, `flutter precache --web ...` and `flutter --version` under `FLUTTER_STORAGE_BASE_URL` pointing at it,
   `FLUTTER_GIT_URL` the row's URL, `FLUTTER_ROOT`, `CI=true`, `TAR_OPTIONS=--no-same-owner` and both analytics variables. A
   request the release does not hold fails the install and is listed. With `engine_release` empty nothing is precached
-  (`flutter precache  not configured ([flutter] engine_release)`); nothing ever falls back to Google, and build.py runs no
+  (`flutter precache  not configured ([flutter] engine_image or engine_release)`); nothing ever falls back to Google, and build.py runs no
   downloaded script. `sdk install --check` prints `flutter precache P  ok|missing` for each platform
   and `flutter tool  ok|not built`.
+- `oci pull REF --out DIR [--platform OS/ARCH] [--path PATH ...] [--insecure]` writes files of a container image, with no
+  docker, podman or skopeo and no repository configuration (it runs from any folder, on Windows, Linux and macOS, with the
+  standard library alone). It follows the distribution protocol every registry speaks: the reference is read as docker reads it
+  (`registry.example:5000/org/name:tag`, `name@sha256:...`, a bare name is Docker Hub's); the manifest is asked for with the
+  OCI and Docker media types; a 401 with `WWW-Authenticate: Bearer realm,service,scope` is answered by asking the realm for a
+  token, anonymously unless a login is found, and a Basic challenge with the login; an image index is narrowed to
+  `--platform` (default: linux and this machine's architecture); the config and each layer are fetched by digest and every
+  blob's SHA-256 is checked before it is read (a manifest named by digest is checked against its bytes). Layers are applied
+  in order, gzip or plain tar, with whiteouts (`.wh.NAME`) and opaque directories (`.wh..wh..opq`) removing what lower layers
+  wrote; a zstd layer is refused saying so. Only the `--path`s (files or folders, as paths in the image; none: all of it) are
+  written, each at its own path below DIR, and nothing outside DIR: a member that climbs out, a link that leaves, or a path
+  through such a link is refused. Where a system cannot make a symbolic link it is reported and left out. A login comes from
+  `BUILD_OCI_USER` and `BUILD_OCI_PASSWORD`, else the registry's entry (`auths`, `auth` base64 of `user:password`) in
+  `$REGISTRY_AUTH_FILE`, `$XDG_RUNTIME_DIR/containers/auth.json`, `~/.config/containers/auth.json` or
+  `$DOCKER_CONFIG/config.json` (`~/.docker/config.json`); a credential helper is never run and no login is ever printed.
+  `HTTPS_PROXY` and `NO_PROXY` and the machine's certificate store apply as to build.py's other downloads. Example, the
+  precached cache of a Flutter SDK image:
+
+      python tools/build.py oci pull ghcr.io/OWNER/flutter-web:TAG --out cache-out --path opt/flutter/bin/cache
+
+  leaves `cache-out/opt/flutter/bin/cache/` (the Dart SDK, the engine stamp, the web SDK), which is what `bin/cache` of a
+  checkout of that Flutter holds.
 - `sdk install` also builds Flutter's own tool ahead. Its launcher (`bin/internal/shared.{sh,bat}`) runs `dart pub upgrade` in
   `packages/flutter_tools` whenever `bin/cache/flutter_tools.snapshot` is missing or `flutter_tools.stamp` (the revision and
   `FLUTTER_TOOL_ARGS`) is stale, and no flag or variable makes that offline. So before any `flutter` command build.py runs the

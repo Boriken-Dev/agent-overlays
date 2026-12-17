@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- release: `build.py oci pull REF --out DIR [--platform OS/ARCH] [--path PATH ...]` writes the chosen files of a container image from any registry that speaks the distribution protocol, in standard-library Python with no docker, podman or skopeo and no repository configuration: Bearer and Basic challenges, image indexes by platform, every blob checked against its digest, gzip and plain layers with whiteouts, nothing written outside the folder, logins from the environment or docker's and podman's auth files. `sdk install` takes the Flutter engine cache from an image with `[flutter] engine_image` and `engine_image_path`; `engine_release` is demoted to an explicit fallback that an image overrides.
+
 - release: `build.py` mirrors the pinned Flutter engine's release on the deps branch (`[deps.engine]`, `folder` and `include`): `deps sync` writes `engine/REVISION/` with the release's `MANIFEST.txt` and assets, each verified by its hash, `deps check` holds the branch to it, and `sdk install --deps` precaches from it with no network request.
 - release: `build.py` keeps the files below a directory a Rust source names the front of (`include_str!(concat!("../doc/", $name, ".md"))`), with their `.cargo-checksum.json` entries, so a proc macro that includes its documentation builds from the vendored crate; `deps check` names a mirror that left them out and `deps sync` rewrites it.
 
