@@ -16,6 +16,9 @@ find, and they are found one consumer at a time.
 | A form for settings | `guatiao-intake`: `form_for`, `#[derive(Form)]` for sections and widgets | a form laid out by hand from the field list |
 | An extension point (handlers, providers, plugins) and loading its extensions | `guatiao` kinds, with `load` and a `guatiao-source-*` per language ([PLUGINS.md](../specialized/PLUGINS.md)) | `libloading` plus a hand-written entry symbol and registry; a Rust trait object across a library boundary |
 | A channel of whole messages over a stream, its framing, or a stream adapter (memory, stdio, TCP) | `coqui-transport`: `Channel`, `StreamChannel::builder(codec)`, `frame::LengthPrefix`, `Split`, `Duplex`, modules `memory`, `stdio`, `tcp` | a channel, a length prefix or a reader thread written per transport crate |
+| A link between two of our own programs, or to our apps and browsers: pairing, proof of a key, named streams, an event stream | `cabuya`, which carries it over WebTransport, QUIC, a socket or a WebSocket by what both ends can do; values on it in guatiao's wire format | an HTTP + JSON API between our own pieces, an event stream fixed to WebSocket, a second pairing or framing |
+| A configuration file | `anycfg` (layered files, any serde format), the type described by guatiao ([CONFIG.md](CONFIG.md)) | a reader per format, a settings file of our own beside the configuration |
+| Data a program keeps: records, keys, secrets' references, state | `coqui-db` (SQLite and PostgreSQL behind one API, schema migrations), a column per field | a `keys.json` or `passwords.json` beside the configuration, a JSON blob in a column, a store per backend |
 | A command line | `clap` with the derive API ([APPLICATION.md](../specialized/APPLICATION.md)) | a hand-written parser over `std::env::args`, `argh`, `pico-args` |
 | Serialisation | `serde` | hand-written visitors over a format crate's tree |
 | JSON, TOML (keeping a user's file and comments: `toml_edit`), YAML | `serde_json`, `toml`, `serde-saphyr` | `serde_yaml` (unmaintained) |
@@ -38,6 +41,42 @@ and use the crate.** An existing local copy is replaced and deleted, not kept
 beside it. A hash or a parser backing a trust decision is the thing to borrow
 first, not the thing a zero-dependency goal excuses
 (`../../kb/RUST.md`, "Don't hand-roll").
+
+## Formats, links and stores are not ours to write
+
+Our own pieces already share one way to describe a value (guatiao), one way
+to read configuration (anycfg), one way to keep data (coqui-db), one link
+(cabuya) and, for apps, one framework (caney, with guatiao's Dart binding and
+forms). Writing around them is scope creep: it adds a format, a conversion and
+a code path to keep, and it is slower.
+
+- **No format code of our own.** A `json!` literal, a hand-built map, a
+  `to_string` of JSON passed along, a parser of a file we also write: each is
+  a second description of a type that guatiao or serde already describes.
+  Code that names a format exists only where outside code demands that
+  format (a third party's API, a file another program reads).
+- **No double conversions.** A value goes from its type to the wire and back,
+  once: not type to JSON text to `Value` to type, nor through an HTTP body
+  between two of our own processes.
+- **JSON, YAML or TOML is something a client may ask for, never what our
+  pieces require.** A public API may offer them (chosen by `Accept`); our
+  own links carry guatiao's wire format over cabuya.
+- **The transport is chosen, not hardcoded.** An event stream or a channel
+  goes over cabuya, which picks WebTransport, QUIC, a socket or a WebSocket
+  by availability; never a WebSocket because it was first to hand.
+- **Configuration is the configuration file and data is the database.** No
+  side file for keys, passwords or state; a secret is a reference to the
+  secret store, kept in one of those two.
+- **The database has columns.** A record's fields are columns of their own
+  types; a JSON column is for a document whose shape is not ours.
+- **Say what the limit is, not which backend has it.** "this database takes
+  one client at a time", not "use PostgreSQL": another backend may lift it.
+- **Measure before adding a step.** A copy, a conversion or a round trip
+  added to a path that runs per item, per message or per request needs a
+  reason it is worth its cost.
+
+A review that finds one of these records it as a finding, and the fix
+removes the second path rather than wrapping it.
 
 ## Before adding one
 

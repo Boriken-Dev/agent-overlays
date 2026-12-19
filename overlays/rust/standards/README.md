@@ -14,7 +14,7 @@ base for one kind of crate or feature, and never overrides it.
 | [base/API.md](base/API.md) | naming or renaming anything public, adding a module, an error type, a constructor, a builder or an async API |
 | [base/UNSAFE.md](base/UNSAFE.md) | writing `unsafe`, an `unsafe fn`, a type whose fields carry a safety invariant, or a macro that expands to `unsafe` |
 | [base/DOCS.md](base/DOCS.md) | writing or editing `README.md`, a shipped `AGENTS.md`, the root `AGENTS.md`, or rustdoc |
-| [base/DEPENDENCIES.md](base/DEPENDENCIES.md) | adding a dependency, or writing what a preferred crate already does |
+| [base/DEPENDENCIES.md](base/DEPENDENCIES.md) | adding a dependency, or writing what a preferred crate already does; writing JSON or any format by hand, a link between programs, an event stream, a file a program keeps data in, or a database table |
 | [base/FEATURES.md](base/FEATURES.md) | adding a Cargo feature, an optional dependency, or a feature of a dependency |
 | [base/CONVERSIONS.md](base/CONVERSIONS.md) | adding a `From`, `TryFrom`, `FromStr`, `as_`/`to_`/`into_` method, or any other way into or out of a type |
 | [base/VALUES.md](base/VALUES.md) | adding a type that stands for a value: an address, a name, a version, an identifier |
