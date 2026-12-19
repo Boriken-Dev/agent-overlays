@@ -178,8 +178,10 @@ A section the configuration leaves out is off.
   serves every `linux-*` platform, or a table by platform (`engine_image = { windows-x64 = "...", linux-x64 = "...",
   linux-arm64 = "..." }`), and `engine_image_path` likewise (a string, or a table; a platform with no path takes `bin/cache`).
   The OS/ARCH taken from the image's index is the install platform's (`windows-x64` is `windows/amd64`) unless
-  `engine_image_platform` says otherwise. A platform with no image stops the install naming it (there is no Windows image
-  for ARM64, for example) unless `engine_release` is named, which is then used. `engine_image` wins when both apply.
+  `engine_image_platform` says otherwise. A platform with no image stops the install naming it unless `engine_release` is named, which is then used.
+  `engine_image` wins when both apply. One image may serve several platforms of one OS: `ghcr.io/boriken-dev/flutter-cache-windows`
+  is an index of files-only images (`bin/cache` with the Windows engine, the Dart SDK and the web SDK, made natively on a runner of
+  each architecture, so ARM64 has one although Windows containers do not run there), at the same path as `flutter-windows`.
 - `engine_release` is the older, explicit alternative to an image and is no longer how a repository should get the engine:
   the URL of a plain directory of the engine's release,
   with `{engine}` replaced by the `engine_item` row's version (`https://github.com/OWNER/flutter/releases/download/engine-{engine}`):
