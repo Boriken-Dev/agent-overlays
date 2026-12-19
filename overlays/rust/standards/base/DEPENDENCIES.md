@@ -75,8 +75,52 @@ a code path to keep, and it is slower.
   added to a path that runs per item, per message or per request needs a
   reason it is worth its cost.
 
+- **A provider's or plugin's settings come from the configuration file**,
+  through a typed settings type (`config = T`, `T` described by guatiao),
+  validated and redacted against its schema. Never environment variables,
+  never a provider with no settings type.
+
 A review that finds one of these records it as a finding, and the fix
 removes the second path rather than wrapping it.
+
+### Look the item up before writing it
+
+Knowing the rule is not enough; the item has to be found. Before writing a
+helper, a protocol, a store method, a configuration reader or an HTTP call,
+open the library's own `AGENTS.md` header at the revision the project pins
+(`git -C <checkout> show <rev>:AGENTS.md`) and use the item it names. Each row
+below was written by hand in one of our projects at least once.
+
+| Need | Item | Not |
+| --- | --- | --- |
+| a record kept in a database | typed columns; a wire value only for a shape that is open, in one step: `guatiao::wire::to_bytes_of`, `decode_as` | a whole-record blob beside copied columns; `to_value` then `to_bytes` |
+| a job queue: claim, renew, release | `coqui_db::Claims` (`claim_with`, `renew`, `release`; `SKIP LOCKED`, `LIMIT`) | a `SELECT` of the whole queue |
+| a leader or a named lease | `coqui_db::Leases`, with `term` for fencing | a leases table of our own |
+| a schema change | `coqui_db::SchemaBuilder::step` | `pragma_table_info` and a hand `ALTER` |
+| a database location | `coqui_db::Location::{parse, sqlite_path, redacted, dialect}` | stripping `sqlite:` by hand |
+| several connections | one `coqui_db::Database` with `pool_size`, its `Settings` a section of the configuration | a store per role behind a `Mutex` |
+| events between processes sharing a database | `Transaction::notify`, `Database::listen` | polling |
+| reading the configuration file | `anycfg` with `guatiao_serde::anycfg::register` | codecs registered by hand |
+| checking settings against a schema | `guatiao::validate_map(schema, &values)` | reading `properties` by hand |
+| answering stored settings | `guatiao::schema::redact(schema, &value, "***")` | answering them as kept |
+| a word list that may grow | a unit enum with one `#[map(other)]` variant | `String` and a module of constants |
+| defaults and bounds | one struct-level `#[map(default)]`, `#[schema(minimum, maximum)]`, `NonZeroU32` | a default per field, `.max(1)` patches |
+| an item or options passed to a slot | the typed value, or `&Value` | a `&Map` cloned and converted again |
+| dates and times | `guatiao::value::time` (`Date::try_new`, `Span`, `Timestamp::try_from(SystemTime)`) | calendar arithmetic of our own |
+| random identifiers, constant-time comparison | `coqui_access_kit::secret::{identifier, same, generate}` | hex, randomness and comparison of our own |
+| keys, accounts, grants | coqui-access providers over a table in the project's database | files; a second account check |
+| sign-in rules | `coqui-access-signin` (`SignInRules`) | rules of our own |
+| an outbound HTTP request | `coqui_syshttp::agent()` (the system's proxy and trust store) | `ureq::get` with bundled roots |
+| a link between our programs, or to an app | `cabuya` over `coqui-transport-web` (WebTransport, WebSocket fallback), guatiao wire values on named streams | WebSocket routes of a web framework, HTTP and JSON between our own programs |
+| HTTP answers for outside clients | one negotiation: wire, JSON, YAML chosen by `Accept` | `json!` answers, rendering then parsing again |
+| a helper program and its messages | `coqui_transport::process` (`Process`, `Control::end`, standard error drained), `frame::LengthPrefix` | `std::process::Command` and framing of our own |
+| app screens and settings forms | caney, with guatiao-intake (`provider_form`, `for_schema`, `layout`) and guatiao's Dart binding | form schemas of our own |
+| code several providers share | one crate the project keeps for it | copies across providers; a provider depending on another |
+
+Superseded, never used: `coqui-value`, `coqui-schema` (now guatiao),
+`coqui-web` (now `coqui-transport-web`). When the library lacks the item,
+record that in the library's own queue and add it there
+("When the preferred crate falls short").
 
 ## Before adding one
 
