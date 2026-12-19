@@ -720,6 +720,23 @@ def test_the_commit_must_be_one_the_lock_accepts_when_commit_items_names_rows(bu
     assert f"flutter is at {third}, the lock accepts {second} (app flutter) or {first} (app flutter-upstream)" in err
 
 
+def test_a_commit_the_lock_accepts_passes_whatever_version_newer_tags_give_it(build, flutter_root, capsys):
+    from conftest import git
+
+    root, sdk = flutter_root
+    head = git(sdk, "rev-parse", "HEAD")
+    (root / "tools" / "sdk.lock").write_text(LOCK.replace("a" * 40, head), encoding="utf-8")
+    (sdk / "bin" / "cache" / "flutter.version.json").write_text(
+        '{"frameworkVersion": "3.52.0-0.1.pre", "dartSdkVersion": "3.15.0 (build 3.15.0-72.0.dev)"}', encoding="utf-8"
+    )
+    argv = ["--root", str(root), "flutter", "precache-check", "--flutter-root", str(sdk)]
+    assert build.main(argv) == 1, "without commit_items the version is all there is to go by"
+    assert "flutter reports version 3.52.0-0.1.pre" in capsys.readouterr().err
+    ctx_for(build, root, '[flutter]\ncommit_items = ["app flutter"]\n')
+    assert build.main(argv) == 0
+    assert "note: flutter reports version 3.52.0-0.1.pre" in capsys.readouterr().err
+
+
 def test_a_platform_the_checkout_lacks_is_named_one_line_each(build, flutter_root, capsys):
     root, sdk = flutter_root
     arch = build.host_platform().split("-", 1)[1]

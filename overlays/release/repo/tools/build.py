@@ -3447,20 +3447,27 @@ def flutter_precache_check(ctx: Ctx, args: argparse.Namespace) -> int:
         raise Problem(f"{root}: no bin/cache/flutter.version.json or engine.stamp; run `flutter precache` there")
     text = version_file.read_text(encoding="utf-8")
     found = []
+    head = ""
+    if cfg.commit_items:
+        head = run_git("rev-parse", "HEAD", cwd=root) if git_ok("rev-parse", "HEAD", cwd=root) else ""
+        accepted = [want(row) for row in cfg.commit_items]
+        if head not in accepted:
+            found.append(f"flutter is at {head or 'no commit'}, the lock accepts " + " or ".join(f"{a} ({row})" for a, row in zip(accepted, cfg.commit_items)))
+            head = ""
     got = json_field(text, "frameworkVersion")
     if got != want(cfg.version_item):
-        found.append(f"flutter reports version {got}, the lock says {want(cfg.version_item)}")
+        # Off a release, Flutter names its version after the newest tag the checkout has fetched, so a commit the lock
+        # accepts reports another version once newer tags arrive; only an unchecked commit fails on it.
+        if head:
+            print(f"note: flutter reports version {got} at {head[:12]}, the lock says {want(cfg.version_item)} (the newest fetched tag decides it)", file=sys.stderr)
+        else:
+            found.append(f"flutter reports version {got}, the lock says {want(cfg.version_item)}")
     got = stamp.read_text(encoding="utf-8").strip()
     if got != want(cfg.engine_item):
         found.append(f"flutter's engine is {got}, the lock says {want(cfg.engine_item)}")
     got = json_field(text, "dartSdkVersion")
     if want(cfg.dart_item) not in got:
         found.append(f"flutter's Dart is {got}, the lock says {want(cfg.dart_item)}")
-    if cfg.commit_items:
-        head = run_git("rev-parse", "HEAD", cwd=root) if git_ok("rev-parse", "HEAD", cwd=root) else ""
-        accepted = [want(row) for row in cfg.commit_items]
-        if head not in accepted:
-            found.append(f"flutter is at {head or 'no commit'}, the lock accepts " + " or ".join(f"{a} ({row})" for a, row in zip(accepted, cfg.commit_items)))
     why = flutter_tool_stale(root, os.environ.get("FLUTTER_TOOL_ARGS", ""))
     if why:
         found.append(f"flutter's tool is not built: {why}; its first command would run `pub upgrade` and need the network (`build.py sdk install` builds it ahead)")
