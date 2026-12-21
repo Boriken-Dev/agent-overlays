@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- release: `flutter-web-sdk` rebuilds platform dills and DDC SDKs for Dart-only web-engine patches with the base engine's Dart SDK, and publishes a derived engine release with a provenance manifest and the unchanged base artifacts.
+
 - release: `oci pull` reads Windows container images (the files under `Files/` of each layer, `Hives/` ignored, the index entry chosen by `os`, `architecture` and `os.version`) and skips foreign or non-distributable layers with a note instead of fetching them; `[flutter] engine_image` and `engine_image_path` may be tables by platform (`windows-x64`, `linux-x64`, `linux-arm64`), so `sdk install` takes the engine cache of each platform from its own image.
 - release: `build.py oci pull REF --out DIR [--platform OS/ARCH] [--path PATH ...]` writes the chosen files of a container image from any registry that speaks the distribution protocol, in standard-library Python with no docker, podman or skopeo and no repository configuration: Bearer and Basic challenges, image indexes by platform, every blob checked against its digest, gzip and plain layers with whiteouts, nothing written outside the folder, logins from the environment or docker's and podman's auth files. `sdk install` takes the Flutter engine cache from an image with `[flutter] engine_image` and `engine_image_path`; `engine_release` is demoted to an explicit fallback that an image overrides.
 

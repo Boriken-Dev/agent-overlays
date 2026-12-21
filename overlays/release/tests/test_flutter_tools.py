@@ -3,10 +3,13 @@ overlay's scanner and needs a git identity only when it commits, and the dispatc
 from __future__ import annotations
 
 import importlib.util
+import argparse
+import hashlib
 import os
 import py_compile
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -20,12 +23,12 @@ def run(*args: str, env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-I", *args], capture_output=True, text=True, env=env or ENV)
 
 
-@pytest.mark.parametrize("name", ["flutter_sdk", "flutter_mirror", "flutter_artifacts", "flutter_logproxy"])
+@pytest.mark.parametrize("name", ["flutter_sdk", "flutter_mirror", "flutter_artifacts", "flutter_logproxy", "flutter_web_sdk"])
 def test_each_tool_compiles(name: str, tmp_path: Path) -> None:
     py_compile.compile(str(FLUTTER / f"{name}.py"), cfile=str(tmp_path / "x.pyc"), doraise=True)
 
 
-@pytest.mark.parametrize("name", ["flutter_sdk", "flutter_mirror", "flutter_artifacts"])
+@pytest.mark.parametrize("name", ["flutter_sdk", "flutter_mirror", "flutter_artifacts", "flutter_web_sdk"])
 def test_help_runs_with_no_machine_state(name: str, tmp_path: Path) -> None:
     env = dict(ENV, HOME=str(tmp_path), USERPROFILE=str(tmp_path))
     done = run(str(FLUTTER / f"{name}.py"), "--help", env=env)
@@ -35,6 +38,8 @@ def test_help_runs_with_no_machine_state(name: str, tmp_path: Path) -> None:
 
 def test_no_tool_names_a_private_path_or_a_person() -> None:
     for file in FLUTTER.iterdir():
+        if not file.is_file():
+            continue
         text = file.read_text(encoding="utf-8")
         assert "~/.agents" not in text, file.name
         assert "devel/" not in text and "C:\\Users" not in text, file.name
@@ -46,6 +51,82 @@ def load_mirror():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def load_web_sdk():
+    spec = importlib.util.spec_from_file_location("flutter_web_sdk_under_test", FLUTTER / "flutter_web_sdk.py")
+    web = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(web)
+    return web
+
+
+def test_web_sdk_manifest_replaces_only_web_zip(tmp_path: Path) -> None:
+    web = load_web_sdk()
+    base, commit = "1" * 40, "2" * 40
+    engine = web.engine_id(base, commit)
+    assert len(engine) == 40 and engine != base
+    prefix = f"{web.artifacts.PREFIX}/{base}/"
+    base_entries = {
+        prefix + "flutter-web-sdk.zip": ("a" * 64, 100, "old-web"),
+        prefix + "dart-sdk-linux-x64.zip": ("b" * 64, 200, "old-dart"),
+        "flutter_infra_release/gradle-wrapper/gradle.zip": ("c" * 64, 300, "gradle"),
+    }
+    replacement = tmp_path / "web.zip"
+    replacement.write_bytes(b"patched web SDK")
+    entries, origins, manifest = web.patched_manifest(base, engine, "web-patch", commit, base_entries, replacement)
+    assert len(entries) == len(base_entries)
+    for path, (sha, size, asset) in entries.items():
+        origin = origins[path]
+        assert asset == web.artifacts.asset_name(path)
+        if origin.endswith("/flutter-web-sdk.zip"):
+            assert (sha, size) == (web.artifacts.sha256_file(replacement), replacement.stat().st_size)
+        else:
+            assert (sha, size) == base_entries[origin][:2]
+    assert f"Replaced flutter-web-sdk.zip from web-patch at {commit}" in manifest
+
+
+def test_web_sdk_publish_uploads_verified_base_and_replacement(monkeypatch, tmp_path: Path) -> None:
+    web = load_web_sdk()
+    base, commit = "1" * 40, "2" * 40
+    prefix = f"{web.artifacts.PREFIX}/{base}/"
+    web_zip = tmp_path / "web.zip"
+    with zipfile.ZipFile(web_zip, "w") as z:
+        for name in ("libraries.json", "kernel/dart2js_platform.dill", "kernel/dart2wasm_platform.dill",
+                     "kernel/ddc_outline.dill", "kernel/ddc/stable/dart_sdk.js", "kernel/ddc/canary/dart_sdk.js"):
+            z.writestr(name, b"test")
+    dart = b"base dart sdk"
+    base_entries = {
+        prefix + "flutter-web-sdk.zip": ("a" * 64, 100, "old-web"),
+        prefix + "dart-sdk-linux-x64.zip": (hashlib.sha256(dart).hexdigest(), len(dart), "old-dart"),
+    }
+    uploaded = {}
+    calls = []
+
+    def gh(*args, **kwargs):
+        calls.append(args[:2])
+        if args[:2] == ("release", "view"):
+            return subprocess.CompletedProcess(args, 1)
+        if args[:2] == ("release", "upload"):
+            path = Path(args[3])
+            uploaded[path.name] = path.read_bytes()
+        return subprocess.CompletedProcess(args, 0)
+
+    def download(url, dest):
+        assert url.endswith(f"/engine-{base}/old-dart")
+        dest.write_bytes(dart)
+        return hashlib.sha256(dart).hexdigest(), len(dart)
+
+    monkeypatch.setattr(web.artifacts, "gh", gh)
+    monkeypatch.setattr(web.artifacts, "read_manifest", lambda *_: base_entries)
+    monkeypatch.setattr(web.artifacts, "download", download)
+    args = argparse.Namespace(base_engine=base, source_commit=commit, source_branch="web-patch",
+                              target="org/repo", tree=tmp_path / "tree", web_zip=web_zip, dry_run=False)
+    web.publish(args)
+    engine = web.engine_id(base, commit)
+    assert uploaded[f"flutter__{engine}__dart-sdk-linux-x64.zip"] == dart
+    assert uploaded[f"flutter__{engine}__flutter-web-sdk.zip"] == web_zip.read_bytes()
+    assert b"# Replaced flutter-web-sdk.zip from web-patch" in uploaded["MANIFEST.txt"]
+    assert calls[-1] == ("release", "edit")
 
 
 def test_the_mirror_loads_the_engineering_overlays_scanner() -> None:
