@@ -46,8 +46,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Ubuntu full matrix over every supported version
-          - os: ubuntu-latest
+          # Ubuntu full matrix over every supported version. setup-python has
+          # no Python 3.9 for Ubuntu 26.04, so 3.9 names the release before it.
+          - os: ubuntu-24.04
             python-version: "3.9"
           - os: ubuntu-latest
             python-version: "3.10"
@@ -88,7 +89,7 @@ jobs:
   # releases, so a floor that no longer works would otherwise go unnoticed.
   floors:
     name: Test at the declared dependency floors
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # the last with a Python 3.9
     steps:
       - uses: actions/checkout@v7
         with:
@@ -151,7 +152,7 @@ jobs:
   wheel-smoke:
     name: Installed-wheel smoke test (py${{ matrix.python-version }})
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # the last with a Python 3.9
     strategy:
       fail-fast: false
       matrix:

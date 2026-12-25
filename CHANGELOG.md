@@ -118,6 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- python: the reference test workflow runs its Python 3.9 jobs on `ubuntu-24.04`; setup-python has no 3.9 for Ubuntu 26.04.
 - engineering: `plans next` on a plan whose only open phase is blocked says so, instead of calling every phase checked.
 - private-sync: adopting a `.agents` into a store copies into a sibling directory and renames it into place, and skips a
   symlink that points nowhere with a warning, so a failure no longer leaves a partial store.
