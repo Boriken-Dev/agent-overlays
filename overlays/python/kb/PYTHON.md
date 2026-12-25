@@ -125,6 +125,18 @@ in its `.agents/AGENTS.md`.
   yet: the dirs appear the first time anyone runs one, and a global
   `core.excludesFile` does not travel with the repo.
 
+## Shared test and CI files
+
+The files under `$PYTHON_OVERLAY_ROOT/repo/` are copied verbatim into a repository at the same path. Line 2 or 3 of each names this overlay and the commit it was copied at; a copy is never edited, the overlay is.
+
+| File | What it is |
+| --- | --- |
+| `tests/hermetic.py` | Keeps the test session off the network, limits child processes to the interpreter and isolates the environment; `tests/conftest.py` applies it |
+| `tests/mutation/run.py`, `tests/mutation/mutation_check.py` | The mutation runner and its pytest plugin. The package under test is `PACKAGE = "<import name>"` in the repository's own `tests/mutation/mutants.py`, else the only package directory under `src/`; neither settles it and the run stops saying so. `mutants.py` and the README beside it are the repository's own |
+| `tools/floor_constraints.py` | Writes `floors.txt`, pinning every runtime dependency and extra (not `dev`, `docs`) to its declared floor, for `pip install -c floors.txt`. Standard library; reads TOML with `tomllib` (Python 3.11 or later) or `tomli` (`pip install tomli`) on 3.9 and 3.10 |
+
+The `pyshared` skill keeps the copies equal: `pyshared list`; `pyshared check REPO`, which exits 1 naming each held file that differs or has lost its header; `pyshared update REPO [FILE ...]` (`--all` adds every file, `--commit` stamps another commit than the checkout's HEAD). To adopt, run `pyshared update REPO --all` and keep `pyshared check REPO` in the repository's checks.
+
 ## CI/CD: Implementing the Three-Workflow Split
 
 Templates: `$PYTHON_OVERLAY_ROOT/references/workflows/python/{test,release,docs}.yml`

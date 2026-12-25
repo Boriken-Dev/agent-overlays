@@ -79,3 +79,9 @@ the platform runs the suite on Linux and Windows before it is called done.
 
 Report it; do not gate on it. A threshold rewards tests written to reach
 lines rather than to check behaviour.
+
+## Shared test files
+
+The hermetic-session module, the mutation runner and the dependency-floor
+script are shared files, copied into a repository and kept equal with the
+`pyshared` skill: `../../kb/PYTHON.md`, "Shared test and CI files".

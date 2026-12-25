@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- python: shared test and CI files under `repo/` (`tests/hermetic.py`, the mutation runner, `tools/floor_constraints.py`) and the `pyshared` skill, which adopts them in a repository and checks that its copies are equal.
 - engineering: `workspace-review`, a review of several related repositories together: `repo-review` for each, then who owns what, what is written twice, where pins and standards drift and what is missing.
 - release: `flutter-web-sdk` rebuilds platform dills and DDC SDKs for Dart-only web-engine patches with the base engine's Dart SDK, and publishes a derived engine release with a provenance manifest and the unchanged base artifacts.
 
