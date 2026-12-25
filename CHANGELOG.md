@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- engineering: `workspace-review`, a review of several related repositories together: `repo-review` for each, then who owns what, what is written twice, where pins and standards drift and what is missing.
 - release: `flutter-web-sdk` rebuilds platform dills and DDC SDKs for Dart-only web-engine patches with the base engine's Dart SDK, and publishes a derived engine release with a provenance manifest and the unchanged base artifacts.
 
 - release: `oci pull` reads Windows container images (the files under `Files/` of each layer, `Hives/` ignored, the index entry chosen by `os`, `architecture` and `os.version`) and skips foreign or non-distributable layers with a note instead of fetching them; `[flutter] engine_image` and `engine_image_path` may be tables by platform (`windows-x64`, `linux-x64`, `linux-arm64`), so `sdk install` takes the engine cache of each platform from its own image.
