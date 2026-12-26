@@ -67,10 +67,18 @@ providers/<kind>/<name>/plugin/ that provider as a cdylib: one providers! line
 
 ## The contract
 
-- **A kind grows by appending.** A new method has a default body and comes
-  after every required method; anything else breaks providers already built.
-- **A model grows by fields that default** (`Option`, or a declared
-  default), never by a required field.
+A kind is released once its crate has a version with no pre-release tag.
+
+- **Before release, every method the host expects is required.** A new method
+  is a kind break, and nothing is kept for older providers: a method has a
+  default body only where "not supported" is a real answer.
+- **A released kind grows by appending.** A new method has a default body and
+  comes after every required method; anything else breaks providers already
+  built.
+- **A released model grows by fields that default** (`Option`, or a declared
+  default), never by a required field. A provider ignores a key it does not
+  declare, so a request that narrows what a call does is extended only under
+  a name that older providers refuse.
 - **A test pins the contract**: each kind's table hash and each model's
   required keys, updated only in a commit that means to break providers.
   Know what the hash covers before relying on it: if it is computed over how
