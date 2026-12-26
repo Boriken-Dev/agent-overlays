@@ -2167,6 +2167,31 @@ def report_scan(found: dict[str, list[tuple[str, int, str]]], scanned: int, note
     return 1 if flagged else 0
 
 
+def paths_by_blob(root: Path) -> dict[str, set[str]]:
+    """Every path each object has had in any ref's history.
+
+    `rev-list --objects` lists an object once, under one of its paths, which would hide a blob that
+    `deps.allow` permits there and that also lies elsewhere; the commits' own changes name them all.
+    """
+    names: dict[str, set[str]] = collections.defaultdict(set)
+    for line in run_git("rev-list", "--objects", "--all", cwd=root, binary=True).decode("utf-8", "replace").splitlines():
+        sha, _, path = line.partition(" ")
+        if path:
+            names[sha].add(path)
+    log = run_git(
+        *("-c", "core.quotePath=off", "-c", "log.showRoot=true", "log", "--all"),
+        *("--raw", "-c", "--no-renames", "--no-abbrev", "--format="),
+        cwd=root,
+        binary=True,
+    )
+    for line in log.decode("utf-8", "replace").splitlines():
+        if line.startswith(":"):
+            meta, _, path = line.partition("\t")
+            parents = len(meta) - len(meta.lstrip(":"))
+            names[meta.lstrip(":").split(" ")[2 * parents + 1]].add(path.strip('"'))
+    return names
+
+
 def scan_command(ctx: Ctx, args: argparse.Namespace) -> int:
     """`blob_scan.py`'s contract: what is flagged, then `PASS|FAIL: N flagged, M paths scanned`."""
     allow = Allow(ctx.cfg.deps.allow)
@@ -2198,12 +2223,7 @@ def scan_command(ctx: Ctx, args: argparse.Namespace) -> int:
                     notes.append((sha256(body), len(body), rel))
         return report_scan(found, scanned, notes)
     if args.all_refs:
-        names: dict[str, set[str]] = collections.defaultdict(set)
-        listing = run_git("rev-list", "--objects", "--all", cwd=ctx.root, binary=True).decode("utf-8", "replace")
-        for line in listing.splitlines():
-            sha, _, path = line.partition(" ")
-            if path:
-                names[sha].add(path)
+        names = paths_by_blob(ctx.root)
         shas = list(names)
         kinds = {}
         if shas:

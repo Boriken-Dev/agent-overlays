@@ -505,3 +505,20 @@ def test_scan_allow_by_ref_needs_the_blob_on_that_ref(world, capsys):
     git(work, "add", "-A")
     git(work, "-c", f"user.name={NAME}", "-c", f"user.email={EMAIL}", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: c")
     assert main("push", "-C", work) == 1
+
+
+@pytest.mark.parametrize("other", ["a/x.wasm", "z/x.wasm"])
+def test_scan_allow_needs_every_path_of_the_blob(world, capsys, other):
+    work, bare = world
+    (work / "tools").mkdir()
+    (work / "tools" / "build.py").write_text(FLAGGING_SCAN, encoding="utf-8")
+    project_file(work, '[repo_guard]\n[[repo_guard.scan_allow]]\npath = "cdn/*.wasm"\nreason = "approved"\n')
+    for path in ("cdn/a.wasm", other):
+        (work / path).parent.mkdir()
+        (work / path).write_text("a-wasm\n", encoding="utf-8")
+    git(work, "add", "-A", "-f")
+    git(work, "-c", f"user.name={NAME}", "-c", f"user.email={EMAIL}", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat: two")
+    before = remote_main(bare)
+    assert main("push", "-C", work) == 1
+    assert f"{other}" in capsys.readouterr().out
+    assert remote_main(bare) == before

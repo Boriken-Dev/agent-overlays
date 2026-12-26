@@ -1101,6 +1101,18 @@ def test_scan_all_refs_finds_a_blob_that_history_still_holds(build, tmp_path, ca
     assert "FLAG elf executable: 1" in out and "secret.bin" in out
 
 
+def test_an_allowed_blob_is_refused_at_another_path_in_history(build, tmp_path, capsys):
+    root = init_repo(tmp_path / "paths")
+    ctx_for(build, root, '[deps]\nallow = ["cdn/*:elf executable"]\n')
+    for folder in ("cdn", "a", "z"):
+        (root / folder).mkdir()
+        (root / folder / "x.bin").write_bytes(FLAGGED["elf executable"])
+        commit_all(root, folder)
+    assert build.main(["--root", str(root), "scan", "--all-refs"]) == 1
+    out = capsys.readouterr().out
+    assert "a/x.bin" in out and "z/x.bin" in out and "cdn/x.bin" not in out
+
+
 def test_scan_passes_legacy_text_in_history_and_prints_a_note(build, tmp_path, capsys):
     root = init_repo(tmp_path / "legacy")
     ctx_for(build, root)

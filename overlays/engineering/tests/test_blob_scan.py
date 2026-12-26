@@ -52,6 +52,33 @@ def test_an_archive_anywhere_in_history_fails(repo: Path) -> None:
     assert "FAIL: 1 flagged" in done.stdout
 
 
+def test_a_blob_is_judged_under_every_path_it_has_had(repo: Path) -> None:
+    # Git lists a blob once, so one of these names is the only one `rev-list --objects` shows.
+    for name in ("a-notes.txt", "k.p12", "z-notes.txt"):
+        (repo / name).write_text("the same text\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", name)
+    done = scan(repo)
+    assert done.returncode == 1, done.stdout
+    assert "FLAG key or keystore file: 1" in done.stdout
+
+
+def test_a_key_file_added_by_a_merge_alone_is_found(repo: Path) -> None:
+    git(repo, "checkout", "-q", "-b", "side")
+    (repo / "side.txt").write_text("side\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "side")
+    git(repo, "checkout", "-q", "main")
+    (repo / "main.txt").write_text("main\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "main")
+    git(repo, "merge", "-q", "--no-commit", "--no-ff", "side")
+    (repo / "k.p12").write_text("plain text\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "merge")
+    assert scan(repo).returncode == 1
+
+
 def test_a_key_file_by_name_and_a_private_key_in_text_fail(repo: Path) -> None:
     (repo / "k.p12").write_text("not really")
     body = "\n".join(["-----BEGIN PRIVATE KEY-----", "A" * 64, "B" * 64, "-----END PRIVATE KEY-----", ""])

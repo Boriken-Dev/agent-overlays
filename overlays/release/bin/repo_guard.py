@@ -229,20 +229,43 @@ FLAG_ROW = re.compile(r"^  ([0-9a-f]{6,64}) +\d+  (.+)$")
 FAIL_LINE = re.compile(r"^FAIL: (\d+) flagged, (\d+) paths scanned$")
 
 
+def _blob_paths(guard: Guard, rev: str) -> set[tuple[str, str]] | None:
+    """(object id, path) for every path each blob has had in REV's history (`--all` for every ref); None: no such REV.
+
+    From the commits' own changes: `rev-list --objects` names a blob once, under one of its paths.
+    """
+    out = run(
+        ["git", "-C", guard.repo, "-c", "core.quotePath=off", "-c", "log.showRoot=true", "log", rev]
+        + ["--raw", "-c", "--no-renames", "--no-abbrev", "--format="],
+        check=False,
+        capture=True,
+    )
+    if out.returncode != 0:
+        return None
+    found = set()
+    for line in out.stdout.splitlines():
+        if line.startswith(":"):
+            meta, _, path = line.partition("\t")
+            parents = len(meta) - len(meta.lstrip(":"))
+            found.add((meta.lstrip(":").split(" ")[2 * parents + 1], path.strip('"')))
+    return found
+
+
 def _reachable(guard: Guard, ref: str) -> set[tuple[str, str]]:
-    """(object id, path) of every object reachable from REF (or REMOTE/REF), for a ref-scoped allowance."""
+    """The blobs and paths of REF, else of REMOTE/REF, for a ref-scoped allowance."""
     for name in (ref, f"{guard.remote}/{ref}"):
-        out = run(["git", "-C", guard.repo, "rev-list", "--objects", name], check=False, capture=True)
-        if out.returncode == 0:
-            return {(sha, path) for sha, _, path in (row.partition(" ") for row in out.stdout.splitlines()) if path}
+        found = _blob_paths(guard, name)
+        if found is not None:
+            return found
     return set()
 
 
 def allowed_hits(guard: Guard, scan_output: str) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
     """Split a scan's flagged rows into (allowed, refused) by `[repo_guard] scan_allow`; each row is (kind, id, path).
 
-    An entry names a path glob and may name a `kind`, a `ref` the blob must be reachable from, and a `reason`. A scan that
-    truncated a list (`... N more`) cannot be matched row by row, so nothing in it is allowed.
+    An entry names a path glob and may name a `kind`, a `ref` the blob must be reachable from, and a `reason`. A blob passes
+    only when each path it has had in any ref is allowed; the one that is not is the path reported. A scan that truncated a
+    list (`... N more`) cannot be matched row by row, so nothing in it is allowed.
     """
     rows: list[tuple[str, str, str]] = []
     kind = ""
@@ -257,9 +280,8 @@ def allowed_hits(guard: Guard, scan_output: str) -> tuple[list[tuple[str, str, s
     if not entries or not flagged or int(flagged.group(1)) != len(rows):
         return [], rows
     reach: dict[str, set[tuple[str, str]]] = {}
-    allowed, refused = [], []
-    for kind, sha, path in rows:
-        reason = None
+
+    def reason_for(kind: str, sha: str, path: str) -> str | None:
         for entry in entries:
             if not fnmatch.fnmatchcase(path, entry["path"]) or entry.get("kind", kind) != kind:
                 continue
@@ -267,14 +289,22 @@ def allowed_hits(guard: Guard, scan_output: str) -> tuple[list[tuple[str, str, s
             if ref:
                 if ref not in reach:
                     reach[ref] = _reachable(guard, ref)
-                found = reach[ref]
-                if not any(s.startswith(sha) and p == path for s, p in found):
+                if not any(s.startswith(sha) and p == path for s, p in reach[ref]):
                     continue
-            reason = entry.get("reason", "")
-            break
-        if reason is None:
-            refused.append((kind, sha, path))
+            return entry.get("reason", "")
+        return None
+
+    everywhere = _blob_paths(guard, "--all")
+    if everywhere is None:
+        return [], rows
+    allowed, refused = [], []
+    for kind, sha, path in rows:
+        others = sorted(p for s, p in everywhere if s.startswith(sha) and p != path)
+        denied = next((p for p in [path, *others] if reason_for(kind, sha, p) is None), None)
+        if denied is not None:
+            refused.append((kind, sha, denied))
         else:
+            reason = reason_for(kind, sha, path)
             allowed.append((kind, sha, path + (f" ({reason})" if reason else "")))
     return allowed, refused
 

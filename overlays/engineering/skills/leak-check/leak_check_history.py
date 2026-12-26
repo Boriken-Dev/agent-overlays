@@ -157,6 +157,16 @@ def scan(repo: Path, rules, allow, blob_cap: int) -> dict:
         sha, _, path = line.partition(" ")
         if path:
             blobs.setdefault(sha, path)
+    # `rev-list` names a blob once; where upstream and we both hold it, our path is the one to report.
+    log = git(repo, "-c", "core.quotePath=off", "-c", "log.showRoot=true", "log", "--all",
+              "--raw", "-c", "--no-renames", "--no-abbrev", "--format=")
+    for line in log.splitlines():
+        if line.startswith(":"):
+            meta, _, path = line.partition("\t")
+            parents = len(meta) - len(meta.lstrip(":"))
+            sha = meta.lstrip(":").split(" ")[2 * parents + 1]
+            if sha in blobs and touched_by_us.get(path, True) and not touched_by_us.get(blobs[sha], True):
+                blobs[sha] = path
     if blob_cap and len(blobs) > blob_cap:
         return {"__skipped__": {f"{len(blobs)} blobs exceeds cap {blob_cap}"}, **found}
 

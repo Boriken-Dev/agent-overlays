@@ -119,6 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- engineering, release: `blob-scan`, `build.py scan --all-refs`, `repo-guard`'s `scan_allow` and `leak-check-history` judge a blob under every path it has had. Git lists a blob once, under one of its paths, so one allowed at a path (or named harmlessly there) passed although it also lay at another. A repository takes the `scan` part with its next copy of `tools/build.py`.
 - python: the reference test workflow runs its Python 3.9 jobs on `ubuntu-24.04`; setup-python has no 3.9 for Ubuntu 26.04.
 - engineering: `plans next` on a plan whose only open phase is blocked says so, instead of calling every phase checked.
 - private-sync: adopting a `.agents` into a store copies into a sibling directory and renames it into place, and skips a

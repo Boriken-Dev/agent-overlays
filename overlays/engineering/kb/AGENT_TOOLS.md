@@ -221,7 +221,8 @@ forbidden` adds patterns.
 `repo-guard push` refuses every blob `tools/build.py scan --all-refs` flags. A `[repo_guard] scan_allow` entry lets a
 named blob through when a repository is allowed to carry it: `path` is a glob over the blob's path (`*` crosses `/`),
 `kind` (optional) the kind the scan names (`wasm`, `pdf`, ...), `ref` (optional) a ref the blob must be reachable from at that
-path (`REF`, else `REMOTE/REF`), `reason` the text printed. Each allowed hit prints `allowed: PATH (reason)`; anything
+path (`REF`, else `REMOTE/REF`), `reason` the text printed. A blob passes only when every path it has had in any ref is
+allowed. Each allowed hit prints `allowed: PATH (reason)`; anything
 else is still listed as `refused KIND: ...` and the push stops. A scan that cuts a list short (`... N more`) cannot be
 matched row by row, so none of its hits is allowed. `build.cfg`'s `[deps] allow` is separate: it makes the scan itself
 skip a kind at a path and prints nothing.

@@ -41,6 +41,27 @@ def git(repo, *args, data=None):
     return subprocess.run(["git", "-C", repo, *args], input=data, capture_output=True, check=True).stdout
 
 
+def paths_by_blob(repo, refs):
+    """Every path each object has had in the history of `refs`.
+
+    `rev-list --objects` lists an object once, under one of its paths, so the paths come from the
+    commits' own changes; it still finds what no commit's change shows.
+    """
+    names = collections.defaultdict(set)
+    for line in git(repo, "rev-list", "--objects", *refs).decode("utf-8", "replace").splitlines():
+        sha, _, path = line.partition(" ")
+        if path:
+            names[sha].add(path)
+    log = git(repo, "-c", "core.quotePath=off", "-c", "log.showRoot=true", "log", *refs,
+              "--raw", "-c", "--no-renames", "--no-abbrev", "--format=")
+    for line in log.decode("utf-8", "replace").splitlines():
+        if line.startswith(":"):
+            meta, _, path = line.partition("\t")
+            parents = len(meta) - len(meta.lstrip(":"))
+            names[meta.lstrip(":").split(" ")[2 * parents + 1]].add(path.strip('"'))
+    return names
+
+
 def entropy(b):
     c = collections.Counter(b)
     return -sum(v / len(b) * math.log2(v / len(b)) for v in c.values()) if b else 0.0
@@ -81,12 +102,7 @@ def main(argv):
     repo, refs = argv[0], argv[1:]
     if refs and refs[0] == "--refs":
         refs = refs[1:]
-    names = collections.defaultdict(set)
-    listing = git(repo, "rev-list", "--objects", *(refs or ["--all"]))
-    for line in listing.decode("utf-8", "replace").splitlines():
-        sha, _, path = line.partition(" ")
-        if path:
-            names[sha].add(path)
+    names = paths_by_blob(repo, refs or ["--all"])
     shas = list(names)
     found = collections.defaultdict(list)
     if shas:

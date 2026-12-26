@@ -71,6 +71,17 @@ def test_a_hit_by_someone_else_is_upstream_and_not_ours(tmp_path: Path) -> None:
     assert "repos with OUR leaks: 0" in done.stdout
 
 
+def test_their_blob_committed_by_us_at_another_path_is_ours(tmp_path: Path) -> None:
+    repos = tmp_path / "repos"
+    repo = make_repo(repos, "fork")
+    for who, name in (("stranger", "m.txt"), ("owner", "a.txt"), ("owner", "z.txt")):
+        (repo / name).write_text("sekrit\n")
+        commit(repo, who, name)
+    done = run(repos, patterns(tmp_path))
+    assert done.returncode == 1, done.stdout
+    assert "blob [personal:Sekrit]" in done.stdout
+
+
 def test_a_message_hit_and_the_name_filter(tmp_path: Path) -> None:
     repos = tmp_path / "repos"
     a, b = make_repo(repos, "a"), make_repo(repos, "b")
