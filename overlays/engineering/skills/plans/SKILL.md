@@ -43,6 +43,9 @@ plans list                                        # open and done, with progress
 plans query --select name,status,title,description --where "status='executing'"
 ```
 
+- A sub-plan stays in its parent's folder. Closing or parking it (`plans status PARENT/SUB done ...`, `on-hold -m`) is
+  recorded in its own frontmatter: it then shows `[done]` or `[on-hold]` and leaves the live list. A live status reopens
+  it, and it shows its parent's.
 - A file at the plans root (the old flat layout) is a plan only when it says so: a `status` or `executor`, or a
   `## Progress` section. Anything else there (a queue, notes) is left alone; `migrate` lists it under `ignored`.
 - A complex plan is a folder: `README.md`, and each other `.md` in it is a sub-plan. Name an extra that is not one (a design note) with a leading `_` (`_design.md`), or `validate` fails it as a broken plan.

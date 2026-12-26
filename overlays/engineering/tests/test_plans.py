@@ -550,3 +550,23 @@ def test_a_file_at_the_plans_root_that_is_not_a_plan_is_not_listed(store):
     res = store.migrate()
     assert queue.read_bytes().startswith(b"# Execution queue")
     assert res["ignored"] == ["QUEUE.md", "references/README.md"]
+
+
+def test_a_closed_sub_plan_is_done_and_leaves_the_live_list(store, plan):
+    store.add("relay_support/option_82", title="Option 82")
+    store.add("relay_support/option_83", title="Option 83")
+    closed = store.set_status("relay_support/option_82", "done", note="built", evidence=OWNER)
+    assert closed.status == "done"
+    assert store.require("relay_support/option_82").status == "done"
+    assert [p.name for p in store.live()] == ["relay_support", "relay_support/option_83"]
+    assert [p.name for p in store.completed()] == ["relay_support/option_82"]
+    assert sorted(p.name for p in store.all()) == [
+        "relay_support", "relay_support/option_82", "relay_support/option_83"]
+
+    parked = store.set_status("relay_support/option_83", "on-hold", note="needs the parent's phase 2")
+    assert parked.status == "on-hold"
+    assert [p.name for p in store.on_hold()] == ["relay_support/option_83"]
+
+    # Reopened, a sub-plan is back with its parent's folder.
+    assert store.set_status("relay_support/option_82", "ready").status == "ready"
+    assert store.require("relay_support/option_82").status == "ready"

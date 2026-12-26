@@ -312,6 +312,12 @@ class Plan:
     @property
     def status(self) -> str:
         if self.folder_status:
+            # A sub-plan has no folder of its own: what closed or parked it is in its frontmatter.
+            if "/" in self.name and self.folder_status != "done":
+                if self.meta.get("closed"):
+                    return "done"
+                if self.meta.get("held"):
+                    return "on-hold"
             return self.folder_status
         raw = self.field("status")
         return raw.split()[0].lower() if raw else ""
@@ -763,7 +769,7 @@ class PlansStore:
         d = self.status_dir(status)
         return self._scan_base(d, default_status=status, folder_status=status)
 
-    def live(self) -> "list[Plan]":
+    def _in_live_folders(self) -> "list[Plan]":
         found: "list[Plan]" = []
         for st in LIVE:
             found.extend(self._plans_in_status(st))
@@ -771,14 +777,23 @@ class PlansStore:
         found.extend(self._scan_base(self.root, default_status="draft"))
         return found
 
+    # A sub-plan closed or parked on its own stays in its parent's folder, and is listed by its own state.
+
+    def live(self) -> "list[Plan]":
+        return [p for p in self._in_live_folders()
+                if not ("/" in p.name and p.status in ("on-hold", "done"))]
+
     def on_hold(self) -> "list[Plan]":
-        return self._plans_in_status("on-hold")
+        return self._plans_in_status("on-hold") + [
+            p for p in self._in_live_folders() if "/" in p.name and p.status == "on-hold"]
 
     def completed(self) -> "list[Plan]":
-        return self._plans_in_status("done")
+        return self._plans_in_status("done") + [
+            p for p in self._in_live_folders() + self._plans_in_status("on-hold")
+            if "/" in p.name and p.status == "done"]
 
     def all(self) -> "list[Plan]":
-        return self.live() + self.on_hold() + self.completed()
+        return self._in_live_folders() + self._plans_in_status("on-hold") + self._plans_in_status("done")
 
     def get(self, name: str) -> Optional[Plan]:
         wanted = name[:-3] if name.endswith(".md") else name
@@ -993,21 +1008,23 @@ class PlansStore:
             for key in _closing.FIELDS:
                 plan.meta.pop(key, None)
             plan.meta.update(fields)
+            plan.set_field("held", None)
             plan.set_field("closed", _today())
             plan.set_field("outcome", "%s (%s)" % (note, _closing.summary_line(fields)))
             plan.lines += ["", "## Resolution (%s)" % _today(), "", note, ""] + summary.splitlines()
-        elif status == "on-hold":
-            if not note:
-                raise _fail("parking a plan needs -m: why, and what would restart it")
-            plan.set_field("held", "%s %s" % (_today(), note))
         else:
+            if status == "on-hold" and not note:
+                raise _fail("parking a plan needs -m: why, and what would restart it")
             for key in ("closed", "outcome", "held") + _closing.FIELDS:
                 plan.set_field(key, None)
+            if status == "on-hold":
+                plan.set_field("held", "%s %s" % (_today(), note))
         plan.set_field("status", None)
         plan.meta["updated"] = _today()
         plan.save()
         self._move(plan, STATUS_DIRS[status])
-        plan.folder_status = status
+        if "/" not in plan.name or not plan.folder_status:
+            plan.folder_status = status
         plan.save()
         return plan
 
