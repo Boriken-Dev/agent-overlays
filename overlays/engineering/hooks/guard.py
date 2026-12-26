@@ -8,10 +8,24 @@ Standard library only, Python 3.9+.
 """
 from __future__ import annotations
 
+import sys
+
+
+def read_call():
+    """The payload on standard input of a call this guard judges; exits at once for any other,
+    since a harness may ask it about every tool."""
+    raw = sys.stdin.buffer.read()
+    if b'"execute"' not in raw and b'"Agent"' not in raw and b'"Task"' not in raw:
+        sys.exit(0)
+    return raw
+
+
+if __name__ == "__main__":
+    PAYLOAD = read_call()
+
 import json
 import posixpath
 import re
-import sys
 
 MAX_DEPTH = 4
 
@@ -832,8 +846,8 @@ def judge(payload):
 
 def main():
     try:
-        payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-    except (ValueError, OSError):
+        payload = json.loads(PAYLOAD.decode("utf-8"))
+    except ValueError:
         return
     reason = judge(payload) if isinstance(payload, dict) else None
     if reason:

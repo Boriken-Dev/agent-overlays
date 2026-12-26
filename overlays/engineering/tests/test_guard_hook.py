@@ -333,6 +333,21 @@ def test_as_a_process():
     assert run(json.dumps({"tool": {"kind": "execute", "name": "Bash", "input": {"command": "ls"}}}).encode()) == b""
 
 
+def imports(tool, kind, tool_input):
+    """The modules the hook imports for this call, and what it prints."""
+    payload = json.dumps({"tool": {"kind": kind, "name": tool, "input": tool_input}}).encode()
+    done = subprocess.run([sys.executable, "-I", "-X", "importtime", str(GUARD), "pre-tool"], input=payload,
+                          capture_output=True, timeout=60, check=True)
+    return {line.rsplit("|", 1)[-1].strip() for line in done.stderr.decode().splitlines()}, done.stdout
+
+
+def test_a_tool_it_does_not_judge_returns_at_once():
+    modules, out = imports("Read", "read", {"file_path": "C:/w/pkill.txt"})
+    assert out == b"" and not modules & {"json", "posixpath", "shlex"}
+    modules, out = imports("Bash", "execute", {"command": "pkill x"})
+    assert "json" in modules and json.loads(out)["decision"] == "deny"
+
+
 @params(["'", '"', "$(", "<<", "cat <<EOF", "((((", "}}}}", "`", "a |", "\\", "@'", "<#", "& ", "${", "<(", "$'"])
 def test_unfinished_input_does_not_crash(command):
     for tool in ("Bash", "PowerShell"):
