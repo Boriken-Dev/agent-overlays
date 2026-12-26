@@ -84,7 +84,7 @@ lock = "$LOCALAPPDATA/agent_gate.lock"      # the lock whole-workspace runs shar
 [wsl]                 # the Linux leg of `gate`
 distro = "MyDistro"                         # required unless `exec` is set
 home = "~"                                  # where the clone and the target live in the distribution
-target_max_gb = 40                          # the target is cleared (then fstrim) past this size
+target_max_gb = 40                          # the target is cleared past this size
 jobs = 4                                    # CARGO_BUILD_JOBS
 exec = ["wsl.exe", "-d", "MyDistro", "-u", "builder", "--"]   # instead of the default wsl.exe -d DISTRO --: the argv that runs a command
 ```
@@ -123,8 +123,9 @@ says `WARN audit: ...`, with the list in `OUT/audit.verdict`, when it finds some
 
 Runs `[gate] wsl_steps` in a Linux distribution on a `git archive` of HEAD, under the same lock: the archive is unpacked
 into `[wsl] home`/`gate_NAME`, each step runs there with `CARGO_TARGET_DIR` set beside it and `CARGO_BUILD_JOBS` from
-`[wsl] jobs`, and `PASS wsl:name` or `FAIL wsl:name` is printed. The target is kept between runs and cleared (then
-`fstrim` as root) once it passes `[wsl] target_max_gb`; the clone is removed.
+`[wsl] jobs`, and `PASS wsl:name` or `FAIL wsl:name` is printed. The target is kept between runs and cleared once it
+passes `[wsl] target_max_gb`; the clone is removed. The gate never runs `fstrim`: the distribution is shared, and a
+trim ends any chance of recovering what another session deleted by mistake.
 
 ### `gate merge BRANCH [-C DIR] [--no-push] [--out DIR] [--full]`
 

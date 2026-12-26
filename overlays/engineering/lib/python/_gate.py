@@ -493,14 +493,12 @@ def wsl_path(path: Path) -> str:
     return text.replace("\\", "/")
 
 
-def wsl_prefix(config: at.Config, root: bool = False) -> list[str] | None:
-    """The argv that runs a command in the Linux distribution: `[wsl] exec`, else `wsl.exe -d DISTRO --`.
-    None for `root` with a custom `exec` (there is no portable way to ask for root)."""
+def wsl_prefix(config: at.Config) -> list[str]:
+    """The argv that runs a command in the Linux distribution: `[wsl] exec`, else `wsl.exe -d DISTRO --`."""
     custom = config.get("wsl", "exec")
     if custom:
-        return None if root else list(custom)
-    distro = config.require("wsl", "distro")
-    return ["wsl.exe", "-d", distro, *(["-u", "root"] if root else []), "--"]
+        return list(custom)
+    return ["wsl.exe", "-d", config.require("wsl", "distro"), "--"]
 
 
 def quote(text: str) -> str:
@@ -595,10 +593,6 @@ def run_wsl(worktree: Path, *, out: Path | None = None, lock: _slots.GateLock | 
         passed = results.get(step["name"]) == "0"
         ok = ok and passed
         say(f"{'PASS' if passed else 'FAIL'} wsl:{step['name']}" + ("" if passed else f"  (see {out / ('wsl_' + step['name'] + '.log')})"))
-    if "cleared target" in text:
-        root = wsl_prefix(config, root=True)
-        if root:  # hand the freed space back to the host's disk image
-            subprocess.run([*root, "fstrim", "/"], capture_output=True)
     if "unpack=1" in text:
         say("FAIL wsl:unpack")
         ok = False

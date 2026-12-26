@@ -18,7 +18,8 @@ A cargo step with `affected = true` runs only the workspace packages the changes
 `--workspace`), and is `SKIP` when none is; `--full` ignores that. `affected` prints the same choice and its reasons.
 
 `wsl` runs `[gate] wsl_steps` in a Linux distribution on a `git archive` of HEAD, with the target directory kept
-between runs and cleared (then `fstrim`) once it passes `[wsl] target_max_gb`.
+between runs and cleared once it passes `[wsl] target_max_gb`. Nothing is trimmed: the distribution is shared, and a
+trim ends any chance of recovering what another session deleted by mistake.
 
 `merge` refuses a branch that is not a fast-forward of main or whose commits carry agent attribution,
 fast-forwards main, runs `run` and `wsl` under one lock, and pushes only through `repo-guard push`. After a failed

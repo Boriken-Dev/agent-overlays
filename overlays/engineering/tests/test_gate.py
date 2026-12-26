@@ -301,7 +301,6 @@ def test_the_default_prefix_runs_wsl_exe_in_the_distribution(repo, tmp_path):
     local.write_text(local.read_text(encoding="utf-8") + '[wsl]\ndistro = "Box"\n', encoding="utf-8")
     config = agent_tools.load(repo, local=local)
     assert _gate.wsl_prefix(config) == ["wsl.exe", "-d", "Box", "--"]
-    assert _gate.wsl_prefix(config, root=True) == ["wsl.exe", "-d", "Box", "-u", "root", "--"]
 
 
 def find_bash():
@@ -443,3 +442,34 @@ def test_worktree_is_given_with_forward_slashes_so_a_shell_script_keeps_it():
     where = PureWindowsPath(r"D:\work\wt")
     assert _gate.argv_of(["sh", "-c", "tool '{worktree}'"], where) == ["sh", "-c", "tool 'D:/work/wt'"]
     assert _gate.argv_of("tool {worktree}/a", where) == ["tool", "D:/work/wt/a"]
+
+
+def fake_wsl_leg(repo, out, monkeypatch, on_run=lambda: None):
+    """`gate wsl` with a stand-in for the distribution: the commands the gate itself ran in it."""
+    write_project(repo, [py_step("x", "pass")], wsl_steps=[{"name": "a", "run": "true"}])
+    local = Path(os.environ["AGENT_TOOLS_LOCAL"])
+    local.write_text(local.read_text(encoding="utf-8") + '[wsl]\ndistro = "Box"\n', encoding="utf-8")
+
+    class FakeSlot:
+        def run(self, command, *, stdout, **kwargs):
+            on_run()
+            stdout.write("cleared target (99 GB)\na=0\n")
+            return 0
+
+    calls = []
+    real = subprocess.run
+
+    def record(argv, *args, **kwargs):
+        if argv and argv[0] == "wsl.exe":
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(_gate.subprocess, "run", record)
+    assert _gate.run_wsl(repo, out=out, slot=FakeSlot(), say=lambda line: None, lock_every=0.05)
+    return calls
+
+
+def test_the_linux_leg_never_trims_the_distribution(repo, tmp_path, monkeypatch):
+    calls = fake_wsl_leg(repo, tmp_path / "out", monkeypatch)
+    assert not [argv for argv in calls if "fstrim" in argv]
