@@ -47,7 +47,9 @@ nowhere, so scanning it is exit 3 with the reason.
 
 Per-repository exemptions
 -------------------------
-``<repo>/.agents/leak-check.toml`` (private, so never shipped) may name hit
+``<repo>/.agents/leak-check.toml`` (private, so never shipped; a worktree
+also takes the main checkout's, and ``$AGENTS_PROJECT_ROOT``'s when that is a
+checkout of the same repository) may name hit
 classes that do not count toward the verdict, in the tree or in commit
 messages::
 
@@ -575,14 +577,46 @@ def own_names_re(names: list[str]) -> re.Pattern | None:
                                for n in names))
 
 
-def _read_exemptions_file(repo: Path) -> tuple[dict, Path | None]:
-    """(the parsed private `.agents/leak-check.toml`, its path) at the target
-    or its git top level; ({}, None) when there is none."""
-    candidates = [repo / ".agents" / EXEMPTIONS_NAME]
+def _origin(repo: Path) -> str:
+    out = _git(["-C", str(repo), "config", "--get", "remote.origin.url"])
+    return out.stdout.decode("utf-8", "surrogateescape").strip() if out.returncode == 0 else ""
+
+
+def same_repository(repo: Path, other: Path) -> bool:
+    """Whether `other` is a checkout of the repository `repo` is one of: a worktree, or a clone of the same
+    or of it."""
+    common = git_common_dir(repo)
+    if common is None or git_common_dir(other) is None:
+        return False
+    if git_common_dir(other) == common:
+        return True
+    origin = _origin(repo)
+    if not origin:
+        return False
+    return origin == _origin(other) or (Path(origin).is_dir() and Path(origin).resolve() == git_toplevel(other))
+
+
+def exemptions_path(repo: Path) -> Path | None:
+    """The private `.agents/leak-check.toml` that governs `repo`: at the target, its git top level, the main
+    checkout of a worktree, or `$AGENTS_PROJECT_ROOT` when that is a checkout of the same repository (another
+    project's exemptions must never weaken this one's scan)."""
+    roots = [repo]
     top = git_toplevel(repo)
-    if top is not None and top != repo:
-        candidates.append(top / ".agents" / EXEMPTIONS_NAME)
-    path = next((c for c in candidates if c.is_file()), None)
+    if top is not None:
+        roots.append(top)
+        common = git_common_dir(repo)
+        if common is not None and common.name == ".git":
+            roots.append(common.parent)
+        project = os.environ.get("AGENTS_PROJECT_ROOT")
+        if project and Path(project).is_dir() and same_repository(repo, Path(project).resolve()):
+            roots.append(Path(project).resolve())
+    candidates = (root / ".agents" / EXEMPTIONS_NAME for root in roots)
+    return next((c for c in candidates if c.is_file()), None)
+
+
+def _read_exemptions_file(repo: Path) -> tuple[dict, Path | None]:
+    """(the parsed `exemptions_path` file, its path); ({}, None) when there is none."""
+    path = exemptions_path(repo)
     if path is None:
         return {}, None
     if _toml is None:
@@ -624,11 +658,7 @@ def load_exemptions(repo: Path) -> tuple[set[str], Path | None]:
 def load_agents_paths(repo: Path) -> list[str] | None:
     """`[agents_paths] allow` of the repository's `.agents/leak-check.toml`: the globs of files that may name the
     directory. None when the table is absent (the ordinary rule); an empty list is strict mode with no allowance."""
-    candidates = [repo / ".agents" / EXEMPTIONS_NAME]
-    top = git_toplevel(repo)
-    if top is not None and top != repo:
-        candidates.append(top / ".agents" / EXEMPTIONS_NAME)
-    path = next((c for c in candidates if c.is_file()), None)
+    path = exemptions_path(repo)
     if path is None or _toml is None:
         return None
     try:

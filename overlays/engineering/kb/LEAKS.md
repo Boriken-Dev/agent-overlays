@@ -76,6 +76,9 @@ infrastructure rules and attribution trailers cannot be exempted. Exempted
 hits, in files and in commit messages, leave the verdict and are still
 counted, one `EXEMPT <file>: N <class>` line per file.
 
+`.agents/` is untracked, so a worktree takes the main checkout's file, as does any scan with `AGENTS_PROJECT_ROOT`
+naming another checkout of the same repository. Another project's file is never used.
+
 One attribution policy is a separate, explicit opt-in in the same file:
 
 ```toml

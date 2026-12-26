@@ -1014,6 +1014,41 @@ class AllowFileInMessages(Base):
         self.assertIn(".agents path", out)
 
 
+class ExemptionsElsewhere(Base):
+    """A checkout without its own private folder takes the file of the repository it is a checkout of."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = __import__("unittest.mock").mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("AGENTS_PROJECT_ROOT", None)
+
+    def main_checkout(self) -> Path:
+        crate = self.repo((".gitignore", NOTES + "\n"), ("src/lib.rs", "// %s\n" % PHASE))
+        git(crate, "add", ".")
+        git(crate, "commit", "-q", "-m", "init")
+        write(crate / NOTES / leak_check.EXEMPTIONS_NAME, 'exempt = ["\'Phase N\'"]\n')
+        return crate
+
+    def test_a_worktree_takes_the_main_checkouts_exemptions(self) -> None:
+        tree = self.root / "tree"
+        git(self.main_checkout(), "worktree", "add", "-q", "--detach", str(tree))
+        code, out = self.scan(tree)
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+
+    def test_the_project_root_counts_for_a_clone_of_it_only(self) -> None:
+        crate = self.main_checkout()
+        clone = self.root / "clone"
+        git(self.root, "clone", "-q", str(crate), str(clone))
+        os.environ["AGENTS_PROJECT_ROOT"] = str(crate)
+        code, out = self.scan(clone)
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        other = self.repo(("src/lib.rs", "// %s\n" % PHASE), name="other")
+        code, out = self.scan(other)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+
+
 class Gate(Base):
     def test_gate_fails_a_verdict_with_a_class_that_did_not_run(self) -> None:
         crate = self.repo(("src/lib.rs", "// nothing private here\n"))
