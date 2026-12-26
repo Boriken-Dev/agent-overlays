@@ -56,17 +56,27 @@ def resolve_package(src: Path, declared) -> str:
     Raises SystemExit naming what to set when neither settles it."""
     if declared is not None:
         if not isinstance(declared, str) or not declared.isidentifier():
-            raise SystemExit(f"mutants.py: PACKAGE must be an import name, not {declared!r}")
+            raise SystemExit(
+                f"mutants.py: PACKAGE must be an import name, not {declared!r}"
+            )
         if not (src / declared).is_dir():
-            raise SystemExit(f"mutants.py: PACKAGE = {declared!r} but {src / declared} is not a directory")
+            raise SystemExit(
+                f"mutants.py: PACKAGE = {declared!r} but {src / declared} is not a directory"
+            )
         return declared
-    found = sorted(
-        entry.name
-        for entry in src.iterdir()
-        if entry.is_dir()
-        and entry.name.isidentifier()
-        and ((entry / "__init__.py").is_file() or (entry / "__init__.pyi").is_file())
-    ) if src.is_dir() else []
+    found = (
+        sorted(
+            entry.name
+            for entry in src.iterdir()
+            if entry.is_dir()
+            and entry.name.isidentifier()
+            and (
+                (entry / "__init__.py").is_file() or (entry / "__init__.pyi").is_file()
+            )
+        )
+        if src.is_dir()
+        else []
+    )
     if len(found) == 1:
         return found[0]
     raise SystemExit(

@@ -120,3 +120,13 @@ def test_floor_constraints_skips_dev_and_docs_extras(tmp_path):
     ) == 0
     assert out.read_bytes() == b"a==1.0\npytest==8\nmkdocs==1\n"
     assert floors.main(["--pyproject", str(tmp_path / "missing.toml")]) == 2
+
+
+def test_the_shared_files_are_black_clean_at_the_floor():
+    """A repository may not edit its copy, so a copy must pass its `black --check` as shipped."""
+    pytest.importorskip("black")
+    done = subprocess.run(
+        [sys.executable, "-m", "black", "--check", "--target-version", "py39", str(OVERLAY / "repo")],
+        capture_output=True, text=True,
+    )
+    assert done.returncode == 0, done.stderr
