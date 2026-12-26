@@ -120,18 +120,43 @@ def rows(path: Path) -> int:
     return _finish(path, out, count)
 
 
+#: What may hold a brace that opens nothing: a string, a character literal, a line comment.
+_LITERAL = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|//.*''')
+_CLOSER = re.compile(r"^\s*\}[;,)\]]*\s*$")
+
+
+def _open_braces(lines: list[str]) -> int:
+    """How many braces `lines` leave open; -1 when they close one they did not open."""
+    depth = 0
+    for line in lines:
+        for char in _LITERAL.sub("", line):
+            depth += (char == "{") - (char == "}")
+            if depth < 0:
+                return -1
+    return depth
+
+
 def both_blocks(path: Path) -> int:
-    """Both sides appended a different block before the same closing brace: keep HEAD's, close it, then the
-    incoming one, which the shared brace after the markers closes."""
+    """Both sides appended a block cut off before the same closing braces: keep HEAD's, close it with copies of
+    those lines, then the incoming one, which the shared lines after the markers close. Any other conflict is
+    refused and the file left as it is."""
     text, _ = read_text(path)
+    items = list(hunks(text.split("\n")))
     out: list[str] = []
     count = 0
-    for item in hunks(text.split("\n")):
+    for i, item in enumerate(items):
         if item[0] == "text":
             out.append(item[1])
-        else:
-            out += item[1] + ["}", ""] + item[2]
-            count += 1
+            continue
+        _, ours, theirs = item
+        count += 1
+        depth = _open_braces(ours)
+        closers = [after[1] for after in items[i + 1:i + 1 + max(depth, 0)] if after[0] == "text"]
+        if depth < 1 or _open_braces(theirs) != depth or len(closers) != depth \
+                or not all(_CLOSER.match(line) for line in closers):
+            raise MergeError(f"{path}: conflict {count} is not two brace blocks sharing their closing lines; "
+                             "resolve it by hand, or with `union` when both sides only add lines")
+        out += ours + closers + ["\r" if closers[-1].endswith("\r") else ""] + theirs
     return _finish(path, out, count)
 
 

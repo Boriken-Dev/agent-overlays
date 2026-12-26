@@ -188,7 +188,7 @@ Runs a command while holding the gate lock, waiting for it like the other gates.
 | `dupes FILE...` | Lists lines that start like a nearby line (what a union leaves when both sides of a changed paragraph were kept); exit 1 if any |
 | `fix-utf8 FILE...` | Turns bytes that are not UTF-8 into the Latin-1 characters they were |
 | `rows FILE` | Merges Markdown table rows keyed by the first cell |
-| `both-blocks FILE` | Both sides appended a different block before the same closing brace: keeps both |
+| `both-blocks FILE` | Both sides appended a brace block before the same closing lines: keeps both, closing the first; any other conflict is refused and left as it is |
 | `continue [-C DIR] [--rounds 40]` | Continues a rebase or cherry-pick, resolving each conflicted path by the first `[merge] rules` entry whose `path` glob matches |
 
 A rule's `how` is `union`, `rows`, `both-blocks`, `pub-lock`, or `ours-then-run` (take HEAD's copy, then run `run` to

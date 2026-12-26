@@ -6,7 +6,7 @@
     merge dupes FILE...          lines that start like a nearby line (what a union leaves); exit 1 if any
     merge fix-utf8 FILE...       bytes that are not UTF-8 become the Latin-1 characters they were
     merge rows FILE              keep HEAD's table rows, add incoming rows whose first cell is new
-    merge both-blocks FILE       both sides appended a block before one closing brace: keep both
+    merge both-blocks FILE       both sides appended a brace block: keep both, else refuse
     merge continue [--rounds N]  continue a rebase or cherry-pick, resolving by rule
 
 `continue` resolves each conflicted path by the first `[merge] rules = [{ path, how, run }]` entry of
@@ -153,7 +153,7 @@ class Merge(LoggingArgs, Cli):
             return _each(self.files, _merge.rows, "hunks")
 
     class BothBlocks(_Files):
-        """Keep both blocks two sides appended before one closing brace."""
+        """Keep both brace blocks two sides appended; refuse any other conflict."""
 
         _parsername_ = "both-blocks"
 

@@ -91,10 +91,24 @@ def test_rows_keep_heads_and_add_the_new_ones_by_first_cell(tmp_path):
 
 
 def test_both_blocks_close_the_first_and_keep_the_second(tmp_path):
-    path = put(tmp_path, conflict("    #[test]\n    fn a() {\n        1;\n    }", "    #[test]\n    fn b() {\n        2;\n    }", "mod t {", "}"))
+    ours = "    #[test]\n    fn a() {\n        \"}\";"
+    theirs = "    #[test]\n    fn b() {\n        2;"
+    path = put(tmp_path, conflict(ours, theirs, "mod t {", "    }\n}"))
     _merge.both_blocks(path)
-    text = path.read_text(encoding="utf-8")
-    assert text.index("fn a()") < text.index("fn b()") and "<<<<<<<" not in text
+    assert path.read_text(encoding="utf-8") == f"mod t {{\n{ours}\n    }}\n\n{theirs}\n    }}\n}}\n"
+
+
+@pytest.mark.parametrize("ours, theirs", [
+    ('zeroize = { version = "1" }', 'agentic-host = { path = "../h" }'),
+    ("    launchers: Vec<String>,", "    origins: Vec<String>,"),
+    ("    fn a() {}", "    fn b() {}"),
+])
+def test_both_blocks_refuses_what_is_not_a_brace_block(tmp_path, ours, theirs):
+    text = conflict(ours, theirs, "struct S {", "}")
+    path = put(tmp_path, text)
+    with pytest.raises(_merge.MergeError, match="not two brace blocks"):
+        _merge.both_blocks(path)
+    assert path.read_text(encoding="utf-8") == text
 
 
 def test_show_prints_the_word_differences(tmp_path):
