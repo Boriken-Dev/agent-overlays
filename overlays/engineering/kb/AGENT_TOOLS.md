@@ -103,7 +103,10 @@ With no command it only waits for room.
   `BUILD_SLOT_FLOOR_GB` / `floor_gb`, `BUILD_SLOT_DISK_FLOOR_GB` / `disk_floor_gb`, `BUILD_SLOT_MAX_LOAD` / `max_load`.
 - The ceiling is `--limit`, else the one integer in `<dir>/limit` (read on every check, so editing it reaches callers
   already waiting), else `[build_slot] limit`, else 8.
-- While it waits it says which measure is short and by how much, once, and again when another one is.
+- Callers are admitted first come, first served: each holds a ticket in `<dir>/queue` while it waits, and only the
+  oldest live one is checked against the above, so its own lower `--limit` or fuller disk holds back those behind it.
+- While it waits it says which measure is short and by how much (or how many callers are ahead), once, and again when
+  that changes.
 - Starts go through one gate (`<dir>/gate/pid`), held from the check until the new build shows in the process count or
   `--settle` seconds (default 20) pass, so two callers never take the same room. A gate whose holder exited is taken
   over. Nothing is ever stopped.

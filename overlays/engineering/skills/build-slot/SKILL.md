@@ -21,6 +21,9 @@ When the overlay's `[scripts]` launcher is on `PATH`, invoke `build-slot` direct
 
 ## When a build is admitted
 
+Callers waiting on one machine are admitted first come, first served (a ticket each in `<dir>/queue/`): only the oldest
+is measured, so its own lower `--limit` or fuller disk holds back those behind it too.
+
 | Measure | Needed | Variable, or file in `<dir>` |
 | --- | --- | --- |
 | available memory (Windows: the smaller of free memory and the commit left) | the build's reserve (6 GB) plus the floor left free (8 GB) | `BUILD_SLOT_PER_BUILD_GB` / `per_build_gb`, `BUILD_SLOT_FLOOR_GB` / `floor_gb` |

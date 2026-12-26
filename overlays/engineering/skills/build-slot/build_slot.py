@@ -14,6 +14,9 @@ A new heavy build is admitted only while all of these hold, checked every few se
 - the disk the build writes to (`$CARGO_TARGET_DIR`, else the current directory) has 20 GB free;
 - fewer heavy builds run than the ceiling.
 
+Callers that wait are admitted in the order they came (a ticket each in `<dir>/queue`): only the oldest one is
+checked against these, so its own lower `--limit` or fuller disk holds back those behind it too.
+
 Each number is an environment variable or a file holding it in `<dir>`, the variable winning:
 `BUILD_SLOT_PER_BUILD_GB` / `per_build_gb`, `BUILD_SLOT_FLOOR_GB` / `floor_gb`, `BUILD_SLOT_DISK_FLOOR_GB` /
 `disk_floor_gb`, `BUILD_SLOT_MAX_LOAD` / `max_load` (busy cores). The ceiling is `--limit`, else the one integer
