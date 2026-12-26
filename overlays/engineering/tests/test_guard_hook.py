@@ -12,7 +12,7 @@ sys.path.insert(0, str(GUARD.parent))
 import guard  # noqa: E402
 
 CWD = "C:/work/project"
-SP = "C:/Users/u/AppData/Local/Temp/claude/s/abc/scratchpad"
+SP = "D:/profile/AppData/Local/Temp/claude/s/abc/scratchpad"
 
 
 def judge(tool, command, cwd=CWD):
