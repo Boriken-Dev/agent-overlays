@@ -107,7 +107,8 @@ reason  = "the program discovers a project's skills and AGENTS.md in its .agents
   glob or brace. A phrase naming one, an entry with no `files`, `phrases` or `reason`, or a phrase that is not `.agents` or
   `.agents/<name>` is exit 2. A line with one allowed and one private occurrence is still a hit.
 - Nothing is silent: the report prints `ALLOWED <n> by entry <k>: <reason>` and warns `STALE` for each phrase that matched
-  nothing, so an allowance that outlives its code is noticed. Commit messages are not affected.
+  nothing, so an allowance that outlives its code is noticed. A commit message has no file, so there the listed
+  phrases alone decide.
 - A fixture that names a private folder (`.agents/kb` as a test directory) is a hit; rename the fixture rather than allow it.
 
 ## When

@@ -991,6 +991,29 @@ class PublicConventionAllowFile(Base):
         self.assertNotIn(leak_check.ALLOW_NAME + ":1", out)
 
 
+class AllowFileInMessages(Base):
+    ALLOW = PublicConventionAllowFile.ALLOW
+    crate = PublicConventionAllowFile.crate
+
+    def message(self, text: str) -> Path:
+        crate = self.crate(("src/a.rs", "x\n"))
+        git(crate, "add", ".")
+        git(crate, "commit", "-q", "-m", text)
+        return crate
+
+    def test_a_listed_phrase_in_a_message_is_allowed(self) -> None:
+        crate = self.message("feat: read %s/skills" % NOTES)
+        for extra in ((), ("--commits-only",)):
+            code, out = self.scan(crate, *extra)
+            self.assertEqual(code, leak_check.EXIT_OK, out)
+
+    def test_an_unlisted_path_in_a_message_still_fails(self) -> None:
+        crate = self.message("docs: see %s/plans/x.md" % NOTES)
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertIn(".agents path", out)
+
+
 class Gate(Base):
     def test_gate_fails_a_verdict_with_a_class_that_did_not_run(self) -> None:
         crate = self.repo(("src/lib.rs", "// nothing private here\n"))

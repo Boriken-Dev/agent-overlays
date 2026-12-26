@@ -98,8 +98,8 @@ AND its text equals one of the entry's ``phrases``. An occurrence naming a priva
 ``references``, ``kb``, ``findings``, ``decisions``, ``tools``, ``bin``, ``overlays``, ``reviews``, ``assets``, ``flows``,
 ``ideas``, ``research``, ``notes``, ``TODO``), or followed by a glob or brace, is never allowed: a phrase naming one is
 exit 2, as is an entry with no ``files``, ``phrases`` or ``reason``. The report counts what each entry allowed
-(``ALLOWED <n> by entry <k>: <reason>``) and warns ``STALE`` for a phrase that matched nothing. Commit messages are not
-affected.
+(``ALLOWED <n> by entry <k>: <reason>``) and warns ``STALE`` for a phrase that matched nothing. A commit message has no
+file, so there the listed phrases alone decide, and nothing is counted.
 
 The pattern file
 ----------------
@@ -678,9 +678,11 @@ class AllowFile:
         self.path = path
         self.entries = entries
 
-    def unallowed(self, rel: str, line: str) -> int:
-        """Occurrences of `.agents` in `line` that no entry allows; allowed ones are counted on their entry."""
-        rel = rel.replace("\\", "/")
+    def unallowed(self, rel: str | None, line: str) -> int:
+        """Occurrences of `.agents` in `line` that no entry allows; allowed ones are counted on their entry.
+        With no `rel` (a commit message) the phrases alone decide, and nothing is counted."""
+        if rel is not None:
+            rel = rel.replace("\\", "/")
         left = 0
         for m in AGENTS_RE.finditer(line):
             occ = OCCURRENCE_RE.match(line, m.start())
@@ -698,10 +700,10 @@ class AllowFile:
             entry = None
             if phrase is not None:
                 entry = next((e for e in self.entries
-                              if phrase in e.used and any(g.match(rel) for g in e.files)), None)
+                              if phrase in e.used and (rel is None or any(g.match(rel) for g in e.files))), None)
             if entry is None:
                 left += 1
-            else:
+            elif rel is not None:
                 entry.used[phrase] += 1
         return left
 
@@ -894,7 +896,8 @@ def unpushed_commits(repo: Path) -> set[str]:
 
 
 def scan_commits(repo: Path, plan_re=None, full: bool = False,
-                 allow_coauthor: bool = False) -> tuple[list[tuple[str, str, str]], int, int]:
+                 allow_coauthor: bool = False,
+                 allow: AllowFile | None = None) -> tuple[list[tuple[str, str, str]], int, int]:
     """Commit messages: every one for attribution trailers, and the unpushed
     ones (every one with ``full``) for the tree's private-note patterns too --
     a pushed message can only be fixed by rewriting history.
@@ -923,6 +926,8 @@ def scan_commits(repo: Path, plan_re=None, full: bool = False,
                               ("decision id", DECISION_RE), ("plan label", PLAN_LABEL_RE),
                               ("plan basename", plan_re)):
             match = pattern.search(body) if pattern is not None else None
+            if match and kind == ".agents path" and allow is not None and not allow.unallowed(None, body):
+                match = None
             if match:
                 hits.append((sha[:12], kind, match.group(0)))
     return hits, examined, checked
@@ -1157,7 +1162,7 @@ class LeakCheck(LoggingArgs, Cmd):
         commits = checked = 0
         if is_git_worktree(repo):
             commit_hits, commits, checked = scan_commits(
-                repo, alternation(distinctive), self.full, self._allow_coauthor)
+                repo, alternation(distinctive), self.full, self._allow_coauthor, allow)
         hits, commit_hits, exempted = split_exempt(hits, commit_hits, self._exempt)
 
         print("files:    %d listed, %d read, %d skipped (binary or unreadable)"
@@ -1305,8 +1310,13 @@ class LeakCheck(LoggingArgs, Cmd):
             print("\nCANNOT CHECK: not a git repository, so there are no commit "
                   "messages to scan: %s" % repo)
             return EXIT_CANNOT_CHECK
+        try:
+            allow = load_allow(repo)
+        except UsageError as exc:
+            print("allow:    UNUSABLE -- %s" % exc, file=sys.stderr)
+            return EXIT_USAGE
         hits, commits, checked = scan_commits(repo, plan_re, self.full,
-                                              self._allow_coauthor)
+                                              self._allow_coauthor, allow)
         _, hits, exempted = split_exempt([], hits, self._exempt)
         print("mode:     commit messages only (tree scan SKIPPED)")
         print(self._commits_line(commits, checked))
