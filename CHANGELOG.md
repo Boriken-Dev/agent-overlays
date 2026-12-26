@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - engineering: the gate lock of a process that is no longer running (a killed `gate`) is taken over, saying so, instead of being waited on forever; a process that may not be opened counts as running.
 - engineering: `gate wsl` no longer runs `fstrim` as root in the distribution after clearing a target.
+- engineering: `gate` removes the verdicts and logs an earlier run left for the steps it is about to run, so an old PASS is never read as the new one.
 
 ### Added
 

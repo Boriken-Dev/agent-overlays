@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import glob
 import io
 import math
 import os
@@ -396,6 +397,29 @@ def default_out(worktree: Path) -> Path:
     return path
 
 
+def forget_results(out: Path, steps: list[dict[str, Any]], configured: list[dict[str, Any]], prefix: str = "",
+                   suffixes: tuple[str, ...] = (".verdict", ".log")) -> None:
+    """Remove what an earlier run left in `out` for these steps: an old verdict must never be read as this run's.
+    A step with `select` or `by_rust_version` also writes `NAME_*` files; those of another step are kept."""
+    others = {s["name"] for s in configured} - {s["name"] for s in steps}
+    for step in steps:
+        name = step["name"]
+        for suffix in suffixes:
+            (out / f"{prefix}{name}{suffix}").unlink(missing_ok=True)
+            if not (step.get("select") or step.get("by_rust_version")):
+                continue
+            for path in out.glob(glob.escape(f"{prefix}{name}_") + "*" + suffix):
+                stem = path.name[len(prefix):-len(suffix)]
+                if not any(len(o) > len(name) and (stem == o or stem.startswith(o + "_")) for o in others):
+                    path.unlink(missing_ok=True)
+
+
+def forget_wsl_results(out: Path, config: at.Config) -> None:
+    steps = config.get("gate", "wsl_steps", [])
+    (out / "wsl.verdict").unlink(missing_ok=True)
+    forget_results(out, steps, steps, prefix="wsl_", suffixes=(".log",))
+
+
 def step_list(config: at.Config, key: str, only: list[str]) -> list[dict[str, Any]]:
     steps = config.get("gate", key, [])
     if only:
@@ -442,11 +466,16 @@ def run_gate(worktree: Path, *, only: list[str] | None = None, out: Path | None 
     steps = step_list(config, "steps", only or [])
     if not config.get("gate", "steps"):
         raise GateError(f"{config.where('gate', 'steps')}: [gate] steps is required")
+    out = (out or default_out(worktree))
+    out.mkdir(parents=True, exist_ok=True)
+    if not plan_only:
+        # Before the tree is checked and the lock waited for: a run that is refused or still queued has passed nothing.
+        forget_results(out, steps, config.get("gate", "steps"))
+        if not only:
+            (out / "audit.verdict").unlink(missing_ok=True)
     problem = unfinished(worktree)
     if problem:
         raise GateError(f"{worktree} is {problem}: refusing to pass a partial tree")
-    out = (out or default_out(worktree))
-    out.mkdir(parents=True, exist_ok=True)
     changed = changed_paths(worktree, config, base)
     own_lock = lock is None and not plan_only
     lock = lock or (None if plan_only else lock_for(config, worktree.name, lock_every))
@@ -551,11 +580,13 @@ def run_wsl(worktree: Path, *, out: Path | None = None, lock: _slots.GateLock | 
     if not all_steps:
         raise GateError(f"{config.where('gate', 'wsl_steps')}: [gate] wsl_steps is required")
     prefix = None if plan_only else wsl_prefix(config)
+    out = out or default_out(worktree)
+    out.mkdir(parents=True, exist_ok=True)
+    if not plan_only:
+        forget_wsl_results(out, config)
     problem = unfinished(worktree)
     if problem:
         raise GateError(f"{worktree} is {problem}: refusing to pass a partial tree")
-    out = out or default_out(worktree)
-    out.mkdir(parents=True, exist_ok=True)
     changed, cache, steps = changed_paths(worktree, config, base), {}, []
     for step in all_steps:
         steps += plan_step(step, worktree, config, changed, base, full=full, cache=cache, out=out, say=say,
@@ -634,6 +665,8 @@ def merge_branch(repo: Path, branch: str, *, push: bool = True, out: Path | None
     before = git(repo, "rev-parse", main)
     git(repo, "merge", "-q", "--ff-only", branch)
     say(git(repo, "log", "--oneline", "-1"))
+    # The Linux leg runs second: its verdict of an earlier run must not stand while the first one runs.
+    forget_wsl_results(out or default_out(repo), config)
     lock = lock_for(config, f"{repo.name}-merge", lock_every)
     lock.acquire()
     try:

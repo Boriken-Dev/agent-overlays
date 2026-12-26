@@ -473,3 +473,65 @@ def fake_wsl_leg(repo, out, monkeypatch, on_run=lambda: None):
 def test_the_linux_leg_never_trims_the_distribution(repo, tmp_path, monkeypatch):
     calls = fake_wsl_leg(repo, tmp_path / "out", monkeypatch)
     assert not [argv for argv in calls if "fstrim" in argv]
+
+
+# --- what an earlier run left ----------------------------------------------------------------------------------
+
+
+def stale(out, *names):
+    out.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (out / name).write_text("=== PASS (an earlier run)\n", encoding="utf-8")
+
+
+def test_a_run_removes_the_verdicts_of_an_earlier_one(repo, tmp_path):
+    write_project(repo, [py_step("bad", "raise SystemExit(1)"), py_step("late", "pass"),
+                         py_step("docs", "pass", when=["docs/**"])])
+    out = tmp_path / "out"
+    stale(out, "late.verdict", "late.log", "docs.verdict", "docs.log")
+    ok, _ = run(repo, out, fail_fast=True)
+    assert not ok
+    assert (out / "bad.verdict").is_file()
+    for name in ("late.verdict", "late.log", "docs.verdict", "docs.log"):
+        assert not (out / name).exists(), name
+
+
+def test_the_old_verdicts_are_gone_while_the_run_still_waits_for_the_lock(repo, tmp_path):
+    write_project(repo, [py_step("a", "pass")])
+    out = tmp_path / "out"
+    stale(out, "a.verdict")
+    path = tmp_path / "gate.lock"
+    path.mkdir()
+    thread = threading.Thread(target=run, args=(repo, out), daemon=True)
+    thread.start()
+    end = time.monotonic() + 30
+    while (out / "a.verdict").exists() and time.monotonic() < end:
+        time.sleep(0.05)
+    gone = not (out / "a.verdict").exists()
+    path.rmdir()
+    thread.join(60)
+    assert gone
+
+
+def test_only_the_named_steps_lose_their_old_verdicts(repo, tmp_path):
+    write_project(repo, [py_step("a", "pass"), py_step("a_b", "pass")])
+    out = tmp_path / "out"
+    stale(out, "a_b.verdict", "a.verdict")
+    ok, _ = run(repo, out, only=["a"])
+    assert ok and (out / "a_b.verdict").is_file()
+
+
+def test_the_linux_leg_removes_the_logs_of_an_earlier_run_first(repo, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    stale(out, "wsl.verdict", "wsl_a.log")
+    seen = []
+    fake_wsl_leg(repo, out, monkeypatch, on_run=lambda: seen.append((out / "wsl_a.log").exists()))
+    assert seen == [False]
+
+
+def test_the_numbered_files_of_a_split_step_go_and_a_neighbour_named_like_it_stays(tmp_path):
+    out = tmp_path / "out"
+    stale(out, "test.verdict", "test_1.verdict", "test_1.log", "test_web.verdict", "test_web_2.log")
+    split = {"name": "test", "select": {"dart": "app"}}
+    _gate.forget_results(out, [split], [split, {"name": "test_web"}])
+    assert sorted(p.name for p in out.iterdir()) == ["test_web.verdict", "test_web_2.log"]
