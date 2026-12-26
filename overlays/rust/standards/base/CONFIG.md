@@ -66,11 +66,12 @@ to decide, from the values.
   reported as not applied (`not_applied()`, **house**), or is an error where
   the profile in force says to refuse, so configured-and-applied and
   configured-and-not are told apart.
-- **A guard that refuses or forces a setting stays only where it protects
-  something concrete**, named in its doc comment: another local user taking
-  over a socket, a password crossing the network in the clear. One that
-  protects nothing is a plain option. Refusing a meaningless value (a zero
-  timeout) is validation, not a guard.
+- **A guard is a default, never a floor**: it refuses or forces a setting only
+  where it protects something concrete, named in its doc comment (another local
+  user taking over a socket, a password crossing the network in the clear), and
+  a named setting the user sets turns it off. One that protects nothing is a
+  plain option. Refusing a meaningless value (a zero timeout) is validation, not
+  a guard.
 - **No "weaken", "weaker" or "looser" in public names, docs, logs or UI**: a
   setting is default or non-default.
 
