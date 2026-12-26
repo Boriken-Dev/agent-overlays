@@ -439,3 +439,90 @@ def test_a_process_that_may_not_be_opened_is_alive(monkeypatch):
     assert _slots.alive(1234) is True
     monkeypatch.setattr(_slots.ctypes, "get_last_error", lambda: 87)
     assert _slots.alive(1234) is False
+
+
+# --- admission by load and resources -----------------------------------------------------------------------------
+
+
+def resources(memory=64.0, load=1.0, cores=12, disk=500.0):
+    return _slots.Resources(memory_gb=memory, load=load, cores=cores, disk_free_gb=disk)
+
+
+@pytest.fixture
+def real_floors(monkeypatch):
+    for name in _slots.SETTINGS:
+        monkeypatch.delenv(_slots.SETTINGS[name][0], raising=False)
+
+
+def gated_slot(slot_dir, readings, builds=(), **kw):
+    """A slot whose measures come from `readings`, the last one repeating."""
+    messages = []
+    left = list(readings)
+    slot = _slots.Slot(_slots.SlotConfig(dir=slot_dir, **kw), lister=lambda: list(builds), say=messages.append,
+                       measure=lambda disk: left.pop(0) if len(left) > 1 else left[0])
+    return slot, messages
+
+
+@pytest.mark.parametrize("short, word", [
+    ({"memory": 11.5}, "memory short by 2.5 GB"),
+    ({"load": 12.5, "cores": 12}, "CPU load 12.5"),
+    ({"disk": 12.0}, "8.0 GB short of the 20 GB floor"),
+])
+def test_a_short_measure_keeps_a_build_out_and_says_which(slot_dir, real_floors, short, word):
+    slot, messages = gated_slot(slot_dir, [resources(**short)])
+    with pytest.raises(_slots.SlotTimeout) as caught:
+        slot.acquire(max_wait=0)
+    assert any(word in line for line in caught.value.reasons), caught.value.reasons
+    assert not (slot_dir / "gate").exists()
+
+
+def test_the_wait_is_explained_once_and_ends_when_the_measure_recovers(slot_dir, real_floors):
+    slot, messages = gated_slot(slot_dir, [resources(memory=10.0), resources(memory=10.5), resources(memory=13.0),
+                                           resources(memory=14.0)])
+    slot.acquire(max_wait=30, every=0.01)
+    waiting = [m for m in messages if m.startswith("waiting:")]
+    assert len(waiting) == 1 and "memory short by 4.0 GB" in waiting[0]
+    assert messages[-1].startswith("slot free")
+    slot.release_gate()
+
+
+def test_the_reserve_and_floor_come_from_the_folder_and_the_environment(slot_dir, real_floors, monkeypatch):
+    slot, _ = gated_slot(slot_dir, [resources(memory=10.0)])
+    slot_dir.mkdir(parents=True)
+    (slot_dir / "per_build_gb").write_text("2\n", encoding="utf-8")
+    (slot_dir / "floor_gb").write_text("9\n", encoding="utf-8")
+    with pytest.raises(_slots.SlotTimeout):
+        slot.acquire(max_wait=0)
+    monkeypatch.setenv("BUILD_SLOT_FLOOR_GB", "7")
+    assert slot.acquire(max_wait=0, command=False) == []
+
+
+def test_the_limit_is_still_a_ceiling_and_an_unknown_measure_does_not_block(slot_dir, real_floors):
+    slot, _ = gated_slot(slot_dir, [resources()], builds=["a", "b"], limit=2)
+    with pytest.raises(_slots.SlotTimeout) as caught:
+        slot.acquire(max_wait=0)
+    assert "ceiling 2" in caught.value.reasons[0]
+    unknown = _slots.Resources(memory_gb=None, load=None, cores=4, disk_free_gb=None)
+    slot, _ = gated_slot(slot_dir, [unknown])
+    assert slot.acquire(max_wait=0, command=False) == []
+
+
+def test_the_disk_measured_is_the_one_the_build_writes_to(slot_dir, tmp_path, real_floors, monkeypatch):
+    seen = []
+    slot = _slots.Slot(_slots.SlotConfig(dir=slot_dir), lister=lambda: [], say=lambda m: None,
+                       measure=lambda disk: (seen.append(disk), resources())[1])
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    slot.acquire(max_wait=0, command=False)
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "target"))
+    slot.acquire(max_wait=0, command=False)
+    slot.acquire(max_wait=0, command=False, disk=tmp_path / "step")
+    assert seen == [Path.cwd(), tmp_path / "target", tmp_path / "step"]
+
+
+def test_this_machine_can_be_measured(tmp_path):
+    made = _slots.measure(tmp_path / "not" / "there" / "yet")
+    assert made.cores >= 1 and made.disk_free_gb > 0
+    assert made.memory_gb is None or made.memory_gb > 0
+    assert made.load is None or made.load >= 0
+    if os.name == "nt" or sys.platform.startswith("linux"):
+        assert made.memory_gb and made.load is not None

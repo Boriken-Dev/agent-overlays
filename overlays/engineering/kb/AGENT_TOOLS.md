@@ -73,7 +73,7 @@ name = "A Name"
 email = "name@example.org"
 
 [build_slot]          # all optional
-limit = 8                                   # default 8, unless the limit file says otherwise
+limit = 8                                   # the ceiling: default 8, unless the limit file says otherwise
 processes = ["cargo", "rustc", "flutter_tester", "dart build", "dart test", "dart compile"]   # the defaults
 wsl = ["MyDistro"]                          # also count builds inside these WSL distributions (Windows)
 dir = "$LOCALAPPDATA/build_slot"            # the state directory (default: that, else ~/build_slot)
@@ -93,16 +93,22 @@ exec = ["wsl.exe", "-d", "MyDistro", "-u", "builder", "--"]   # instead of the d
 
 ### `build-slot [--limit N] [--max-wait S] [--every S] [--settle S] -- CMD...`
 
-Runs a heavy build (a running cargo, rustc, Flutter test, Dart build or test) only while fewer than the limit run on
-this machine. With no command it only waits for a slot.
+Runs a heavy build (a running cargo, rustc, Flutter test, Dart build or test) only while this machine has room for it.
+With no command it only waits for room.
 
-- The limit is `--limit`, else the one integer in `<dir>/limit` (read on every check, so editing it reaches callers
+- Room is: available memory of at least a reserve for the build plus a floor left free (6 + 8 GB), a CPU load below the
+  core count (Windows: a half-second sample below 9 tenths of the cores), 20 GB free on the disk the build writes to
+  (`$CARGO_TARGET_DIR`, else the current directory), and fewer heavy builds than the ceiling.
+- Each number is a variable or a file in `<dir>`, the variable winning: `BUILD_SLOT_PER_BUILD_GB` / `per_build_gb`,
+  `BUILD_SLOT_FLOOR_GB` / `floor_gb`, `BUILD_SLOT_DISK_FLOOR_GB` / `disk_floor_gb`, `BUILD_SLOT_MAX_LOAD` / `max_load`.
+- The ceiling is `--limit`, else the one integer in `<dir>/limit` (read on every check, so editing it reaches callers
   already waiting), else `[build_slot] limit`, else 8.
+- While it waits it says which measure is short and by how much, once, and again when another one is.
 - Starts go through one gate (`<dir>/gate/pid`), held from the check until the new build shows in the process count or
-  `--settle` seconds (default 20) pass, so two callers never take the same free slot. A gate whose holder exited is taken
+  `--settle` seconds (default 20) pass, so two callers never take the same room. A gate whose holder exited is taken
   over. Nothing is ever stopped.
-- The command's exit code is returned; only its output goes to stdout. Exit 1: no slot within `--max-wait` (default
-  7200), with who holds the slots; 127: command not found.
+- The command's exit code is returned; only its output goes to stdout. Exit 1: no room within `--max-wait` (default
+  7200), with what runs and what is short; 127: command not found.
 - The state files are those of earlier `build_slot.py` scripts, so old and new callers share one limit and one gate and
   may run at the same time.
 

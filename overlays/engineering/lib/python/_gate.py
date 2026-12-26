@@ -358,7 +358,9 @@ def run_step(step: dict[str, Any], worktree: Path, out: Path, slot: "_slots.Slot
     finished = threading.Event()
     watcher = None
     if held:
-        builds = slot.acquire(**{k: v for k, v in slot_options.items() if k in ("limit", "max_wait", "every")})
+        target = env.get("CARGO_TARGET_DIR") or os.environ.get("CARGO_TARGET_DIR")
+        builds = slot.acquire(disk=cwd / target if target else cwd,
+                              **{k: v for k, v in slot_options.items() if k in ("limit", "max_wait", "every")})
         watcher = threading.Thread(target=slot.settle, args=(len(builds), finished), daemon=True,
                                    kwargs={k: v for k, v in slot_options.items() if k in ("seconds", "poll")})
         watcher.start()

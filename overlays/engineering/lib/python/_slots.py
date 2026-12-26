@@ -1,13 +1,15 @@
 """Build slots and the machine-wide gate lock, shared by `build-slot` and `gate`.
 
 A heavy build is a running cargo, rustc, Flutter test or Dart build or test (the names are configurable).
-`Slot` lets a caller start one only while fewer than a limit run on this machine; starts are serialised through
-a gate directory so two callers never take the same free slot. `GateLock` is the lock that whole-workspace test
-runs share: a directory created with `mkdir`, with a `holder` file inside saying whose it is.
+`Slot` lets a caller start one only while the machine has room for it (available memory, CPU load, free disk) and
+fewer than a ceiling run; starts are serialised through a gate directory so two callers never take the same room.
+`GateLock` is the lock that whole-workspace test runs share: a directory created with `mkdir`, with a `holder`
+file inside saying whose it is.
 
 State on disk, written the same way by every version of this tool, so old and new callers share it:
 
     <dir>/limit      one integer, read on every check (<dir> is $LOCALAPPDATA/build_slot, else ~/build_slot)
+    <dir>/<setting>  one number, optional, read on every check: see `SETTINGS`
     <dir>/gate/pid   the gate directory and the pid of the caller that holds it
     <lock>/holder    "<label> pid <pid> <UTC time>", removed before the lock directory; this tool adds a second
                      line, "native=<os.name> start=<process start time>", saying the pid is one of this system's
@@ -42,6 +44,16 @@ DEFAULT_LOCK_EVERY = 20
 #: A gate directory without a readable pid file is taken over after this many seconds.
 GATE_STALE_SECONDS = 30
 EXIT_NOT_STARTED = 127
+#: What a heavy build needs before it may start: {name of the file in <dir>: (environment variable, default)}.
+#: The variable wins over the file. `max_load` is in load units, one per busy core; its default is the core count,
+#: and 9 tenths of it on Windows, where the measure is a short sample that cannot exceed the count.
+SETTINGS: dict[str, tuple[str, float | None]] = {
+    "per_build_gb": ("BUILD_SLOT_PER_BUILD_GB", 6.0),
+    "floor_gb": ("BUILD_SLOT_FLOOR_GB", 8.0),
+    "disk_floor_gb": ("BUILD_SLOT_DISK_FLOOR_GB", 20.0),
+    "max_load": ("BUILD_SLOT_MAX_LOAD", None),
+}
+GIB = 1024 ** 3
 
 
 def base_dir() -> Path:
@@ -49,10 +61,83 @@ def base_dir() -> Path:
 
 
 class SlotTimeout(Exception):
-    def __init__(self, waited: int, builds: list[str]):
+    def __init__(self, waited: int, builds: list[str], reasons: list[str] | None = None):
         super().__init__(f"no slot after {waited} s")
         self.waited = waited
         self.builds = builds
+        self.reasons = list(reasons or [])
+
+
+@dataclass(frozen=True)
+class Resources:
+    """What the machine has now; None where it cannot be measured, and then it holds nothing back."""
+
+    memory_gb: float | None
+    load: float | None
+    cores: int
+    disk_free_gb: float | None
+
+
+def _memory_gb() -> float | None:
+    """Memory a new process can have without swapping."""
+    try:
+        if os.name == "nt":
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                    (name, ctypes.c_ulonglong) for name in
+                    ("total", "available", "total_page", "avail_page", "total_virtual", "avail_virtual", "extended")]
+
+            status = Status(length=ctypes.sizeof(Status))
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            return status.available / GIB
+        if sys.platform == "darwin":
+            text = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=30).stdout
+            page = int(re.search(r"page size of (\d+) bytes", text).group(1))
+            free = sum(int(n) for n in re.findall(r"^Pages (?:free|inactive|speculative):\s+(\d+)", text, re.M))
+            return free * page / GIB
+        text = Path("/proc/meminfo").read_text(encoding="ascii", errors="replace")
+        return int(re.search(r"^MemAvailable:\s+(\d+) kB", text, re.M).group(1)) * 1024 / GIB
+    except (OSError, AttributeError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def _load(cores: int, sample: float = 0.5) -> float | None:
+    """The 1-minute load average; on Windows, which keeps none, the cores busy over a short sample."""
+    if os.name != "nt":
+        try:
+            return os.getloadavg()[0]
+        except (OSError, AttributeError):
+            return None
+
+    def times() -> tuple[int, int] | None:
+        idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+        return idle.value, kernel.value + user.value  # kernel time includes the idle time
+
+    first = times()
+    time.sleep(sample)
+    second = times()
+    if not first or not second or second[1] <= first[1]:
+        return None
+    return max(0.0, 1.0 - (second[0] - first[0]) / (second[1] - first[1])) * cores
+
+
+def _disk_free_gb(path: Path) -> float | None:
+    """Free space on the disk that holds `path`, which need not exist yet."""
+    for folder in (path.absolute(), *path.absolute().parents):
+        if folder.exists():
+            try:
+                return shutil.disk_usage(folder).free / GIB
+            except OSError:
+                return None
+    return None
+
+
+def measure(disk: Path) -> Resources:
+    cores = os.cpu_count() or 1
+    return Resources(memory_gb=_memory_gb(), load=_load(cores), cores=cores, disk_free_gb=_disk_free_gb(disk))
 
 
 @dataclass
@@ -221,12 +306,14 @@ def _say(text: str) -> None:
 
 
 class Slot:
-    """The limit, the gate and the wait loop. `lister` returns the running heavy builds, one string each."""
+    """The room for a build, the gate and the wait loop. `lister` returns the running heavy builds, one string
+    each; `measure` what the machine has, given the folder whose disk the build writes to."""
 
     def __init__(self, config: SlotConfig, *, lister: Callable[[], list[str]] | None = None,
-                 say: Callable[[str], None] = _say):
+                 say: Callable[[str], None] = _say, measure: Callable[[Path], Resources] = measure):
         self.config = config
         self.say = say
+        self.measure = measure
         self.lister = lister or (lambda: local_builds(config) + wsl_builds(config))
 
     def limit(self, fixed: int | None) -> int:
@@ -238,6 +325,37 @@ class Slot:
             return max(1, int(self.config.limit_file.read_text().strip()))
         except (OSError, ValueError):
             return self.config.limit
+
+    def setting(self, name: str) -> float | None:
+        """The variable, else the file in <dir> (read on every check), else the default of `SETTINGS`."""
+        variable, default = SETTINGS[name]
+        for read in (lambda: os.environ[variable], lambda: (self.config.dir / name).read_text()):
+            try:
+                return float(read().strip())
+            except (KeyError, OSError, ValueError):
+                pass
+        return default
+
+    def shortages(self, builds: list[str], limit: int | None, disk: Path) -> list[tuple[str, str]]:
+        """Why a new heavy build may not start now, [(measure, what is short and by how much)]; [] when it may."""
+        ceiling = self.limit(limit)
+        if len(builds) >= ceiling:
+            return [("count", "%d heavy builds running, ceiling %d" % (len(builds), ceiling))]
+        now, short = self.measure(disk), []
+        build, floor = self.setting("per_build_gb"), self.setting("floor_gb")
+        if now.memory_gb is not None and now.memory_gb < build + floor:
+            short.append(("memory", "memory short by %.1f GB (%.1f GB available, %g GB needed: %g for the build and "
+                          "%g left free)" % (build + floor - now.memory_gb, now.memory_gb, build + floor, build, floor)))
+        most = self.setting("max_load")
+        if most is None:
+            most = now.cores * (0.9 if os.name == "nt" else 1.0)
+        if now.load is not None and now.load >= most:
+            short.append(("load", "CPU load %.1f is not below %.1f (%d cores)" % (now.load, most, now.cores)))
+        least = self.setting("disk_floor_gb")
+        if now.disk_free_gb is not None and now.disk_free_gb < least:
+            short.append(("disk", "the disk of %s has %.1f GB free, %.1f GB short of the %g GB floor"
+                          % (disk, now.disk_free_gb, least - now.disk_free_gb, least)))
+        return short
 
     # -- the gate ---------------------------------------------------------------------------------------------
 
@@ -275,21 +393,26 @@ class Slot:
     # -- waiting and running ----------------------------------------------------------------------------------
 
     def acquire(self, *, limit: int | None = None, command: bool = True, max_wait: int = DEFAULT_MAX_WAIT,
-                every: float = DEFAULT_EVERY) -> list[str]:
-        """Wait for a free slot and, when a command will follow, take the gate; the running builds seen last.
-        The gate is held only while a slot is free: a caller waiting on its own lower limit must not keep
-        everyone else from starting. Raises `SlotTimeout`."""
+                every: float = DEFAULT_EVERY, disk: Path | None = None) -> list[str]:
+        """Wait for room for a build and, when a command will follow, take the gate; the running builds seen last.
+        `disk` is a folder on the disk the build writes to (default: $CARGO_TARGET_DIR, else the current one).
+        The gate is held only while there is room: a caller waiting on its own lower limit must not keep everyone
+        else from starting. Says why it waits once, and again when another measure is the short one. Raises
+        `SlotTimeout`."""
+        disk = Path(disk or os.environ.get("CARGO_TARGET_DIR") or Path.cwd())
         deadline = time.monotonic() + max_wait
         gated = False
+        said: list[str] = []
         try:
             while True:
                 builds = self.lister()
-                free = len(builds) < self.limit(limit)
-                if free and command:
+                short = self.shortages(builds, limit, disk)
+                if not short and command:
                     gated = self.take_gate()
                     if gated:
                         builds = self.lister()
-                        if len(builds) < self.limit(limit):
+                        short = self.shortages(builds, limit, disk)
+                        if not short:
                             self._held = True
                             gated = False
                             self.say("slot free: %d heavy build(s) running" % len(builds))
@@ -297,14 +420,17 @@ class Slot:
                         self.release_gate()
                         gated = False
                     else:
-                        builds = ["(another caller is starting a build)"]
-                elif free:
+                        short = [("gate", "another caller holds the gate")]
+                elif not short:
                     self.say("slot free: %d heavy build(s) running" % len(builds))
                     return builds
+                reasons = [text for _, text in short]
                 if time.monotonic() >= deadline:
-                    raise SlotTimeout(max_wait, builds)
-                self.say("waiting: " + ("another caller holds the gate" if free and command
-                                        else "%d heavy builds running" % len(builds)))
+                    raise SlotTimeout(max_wait, builds, reasons)
+                kinds = [kind for kind, _ in short]
+                if kinds != said:
+                    said = kinds
+                    self.say("waiting: " + "; ".join(reasons))
                 time.sleep(every)
         except BaseException:
             if gated:
@@ -331,7 +457,7 @@ class Slot:
     def run(self, command: list[str], *, limit: int | None = None, max_wait: int = DEFAULT_MAX_WAIT,
             every: float = DEFAULT_EVERY, settle: float = DEFAULT_SETTLE, poll: float = DEFAULT_POLL,
             popen: Callable[..., subprocess.Popen] = subprocess.Popen, **popen_kwargs: Any) -> int:
-        """Run `command` once a slot is free; its exit code. With no command, only wait for a slot (which two
+        """Run `command` once there is room for it; its exit code. With no command, only wait for room (which two
         callers can both see free at once). 1 when no slot frees; 127 when the command is not found."""
         try:
             builds = self.acquire(limit=limit, command=bool(command), max_wait=max_wait, every=every)
@@ -339,6 +465,8 @@ class Slot:
             self.say("no slot after %d s; running:" % timeout.waited)
             for build in timeout.builds:
                 self.say("  " + build)
+            for reason in timeout.reasons:
+                self.say("short: " + reason)
             return 1
         if not command:
             return 0

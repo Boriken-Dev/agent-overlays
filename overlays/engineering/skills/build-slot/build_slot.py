@@ -1,4 +1,4 @@
-"""`build-slot` -- run a heavy build only while fewer than a limit of them run on this machine.
+"""`build-slot` -- run a heavy build only while this machine has room for it.
 
     build-slot [--limit N] [--max-wait S] [--every S] [--settle S] -- CMD...
 
@@ -7,16 +7,26 @@ A heavy build is a running cargo, rustc, Flutter test or Dart build or test; `[b
 distributions too (Windows). Pass the build after `--`; with no command it only waits for a slot, which two
 callers can both see free at once.
 
-The limit is `--limit`, else the one integer in `<dir>/limit` (read on every check, so a change reaches callers
-already waiting), else `[build_slot] limit`, else 8. `<dir>` is `$LOCALAPPDATA/build_slot` (else
-`~/build_slot`), or `[build_slot] dir`.
+A new heavy build is admitted only while all of these hold, checked every few seconds:
+
+- available memory is at least a reserve for the build plus a floor left free (6 GB + 8 GB);
+- the CPU load is below the core count (Windows: a short sample, below 9 tenths of the cores);
+- the disk the build writes to (`$CARGO_TARGET_DIR`, else the current directory) has 20 GB free;
+- fewer heavy builds run than the ceiling.
+
+Each number is an environment variable or a file holding it in `<dir>`, the variable winning:
+`BUILD_SLOT_PER_BUILD_GB` / `per_build_gb`, `BUILD_SLOT_FLOOR_GB` / `floor_gb`, `BUILD_SLOT_DISK_FLOOR_GB` /
+`disk_floor_gb`, `BUILD_SLOT_MAX_LOAD` / `max_load` (busy cores). The ceiling is `--limit`, else the one integer
+in `<dir>/limit`, else `[build_slot] limit`, else 8. Files are read on every check, so a change reaches callers
+already waiting. `<dir>` is `$LOCALAPPDATA/build_slot` (else `~/build_slot`), or `[build_slot] dir`. While it
+waits it says which measure is short and by how much.
 
 Starts are serialised through one machine-wide gate (the directory `<dir>/gate`, holding a `pid` file), held from
 the check until the new build shows in the process count or `--settle` seconds pass, so two callers never take
-the same free slot. A gate whose holder has exited is taken over. Nothing else is ever stopped.
+the same room. A gate whose holder has exited is taken over. Nothing else is ever stopped.
 
 The command's exit code is returned and only its output goes to stdout: this command's own lines go to stderr.
-Exit 1, running nothing, when no slot frees within `--max-wait` (it prints who holds the slots); 127 when the
+Exit 1, running nothing, when there is no room within `--max-wait` (it prints what runs and what is short); 127 when the
 command cannot be found. The state files are the ones earlier `build_slot.py` scripts wrote, so old and new
 callers share one limit and one gate.
 """
@@ -60,7 +70,7 @@ class BuildSlot(LoggingArgs, Cmd):
     ("command",)
 
     limit: int = 0
-    "How many heavy builds may run (default: the limit file, else [build_slot] limit, else 8)."
+    "The most heavy builds that may run, however much room there is (default: the limit file, else 8)."
     ("--limit",)
 
     max_wait: int = _slots.DEFAULT_MAX_WAIT

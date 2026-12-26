@@ -1,11 +1,15 @@
 ---
 name: build-slot
-description: Serialize and cap concurrent heavy builds (cargo, rustc, flutter_tester, dart) across sessions on one machine.
+description: Admit a heavy build (cargo, rustc, flutter_tester, dart) only while the machine has the memory, CPU and disk for it, across sessions.
 ---
 
 # build-slot
 
-Use `build-slot` (`skills/build-slot/build_slot.py`) to wait for and acquire a machine-wide build slot before running heavy compilations or test suites.
+Use `build-slot` (`skills/build-slot/build_slot.py`) before every heavy compilation or test suite: it waits until the machine has room for one more, then runs it. Do not count processes yourself.
+
+```bash
+build-slot -- cargo test --workspace
+```
 
 ## Running
 
@@ -14,3 +18,17 @@ $AGENTS_PYTHON -I $ENGINEERING_OVERLAY_ROOT/skills/build-slot/build_slot.py --he
 ```
 
 When the overlay's `[scripts]` launcher is on `PATH`, invoke `build-slot` directly.
+
+## When a build is admitted
+
+| Measure | Needed | Variable, or file in `<dir>` |
+| --- | --- | --- |
+| available memory | the build's reserve (6 GB) plus the floor left free (8 GB) | `BUILD_SLOT_PER_BUILD_GB` / `per_build_gb`, `BUILD_SLOT_FLOOR_GB` / `floor_gb` |
+| CPU load | below the core count (Windows: 9 tenths of it, over a half-second sample) | `BUILD_SLOT_MAX_LOAD` / `max_load` |
+| free disk where the build writes | 20 GB | `BUILD_SLOT_DISK_FLOOR_GB` / `disk_floor_gb` |
+| heavy builds running | fewer than the ceiling (8) | `--limit`, `limit` |
+
+`<dir>` is `$LOCALAPPDATA/build_slot` (else `~/build_slot`). A variable wins over its file; files are read on every check,
+so a change reaches callers already waiting. While it waits it prints which measure is short and by how much, once, and
+again when another one is. A measure the system does not give holds nothing back. On a machine too small for the
+defaults (a hosted CI runner), lower the reserve and the floor, or every build waits out `--max-wait` and exits 1.

@@ -18,3 +18,6 @@ def no_machine_agent_files(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    # Whatever this machine is doing, a slot is free unless a test says what is short.
+    for name, value in (("PER_BUILD_GB", "0"), ("FLOOR_GB", "0"), ("DISK_FLOOR_GB", "0"), ("MAX_LOAD", "1000000")):
+        monkeypatch.setenv("BUILD_SLOT_" + name, value)
