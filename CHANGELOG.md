@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- engineering: `leak-check` takes a package that a manifest or lock file names, and a field defined in code, as the tree's own names too, and `public_names` in `.agents/leak-check.toml` adds a name only the repository can know is public; the plan's file name still is a hit.
 - engineering: `leak-check` takes a folder's name in either spelling (`my-parser/` for `my_parser`) and a definition with the repository's name in front as the repository's own, so a plan of that name is no hit; the plan's file name still is.
 - engineering: `plans` skips a `_` extra of a plan in the old `<name>.md` plus `<name>/` layout too, so `validate` does not fail it as a sub-plan.
 - engineering: `plans migrate`, `set`, `edit` and the status verbs no longer drop or cut a `Status:` or `Executor:` line that says more than a value or runs over several lines, no longer join blank lines elsewhere in the body, and refuse to rewrite a frontmatter value that runs over several lines.

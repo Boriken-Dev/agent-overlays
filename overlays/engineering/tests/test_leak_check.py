@@ -1142,6 +1142,39 @@ class PlanNamesThatAreNotCitations(Base):
         code, out = run(str(crate))
         self.assertEqual(code, leak_check.EXIT_HITS, out)
 
+    def test_a_package_a_lock_file_names_is_no_plan(self) -> None:
+        write(self.root / NOTES / "plans/completed/wide_bridge.md", "x\n")
+        crate = self.repo(("Cargo.lock", '[[package]]\nname = "wide-bridge"\n'), ("src/a.rs", "use wide_bridge::Span;\n"))
+        code, out = run(str(crate))
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        write(crate / "docs.md", "see wide_bridge.md\n")
+        self.assertEqual(run(str(crate))[0], leak_check.EXIT_HITS)
+
+    def test_a_comment_or_a_longer_package_does_not_make_the_name_public(self) -> None:
+        write(self.root / NOTES / "plans/completed/wide_bridge.md", "x\n")
+        for text in ("# as wide_bridge says\n", 'name = "wide-bridge-sys"\n'):
+            with self.subTest(text=text):
+                crate = self.repo(("Cargo.lock", text), ("src/a.rs", "// wide_bridge step two\n"))
+                self.assertEqual(run(str(crate))[0], leak_check.EXIT_HITS)
+
+    def test_a_field_is_the_codes_own_name_and_a_comment_is_not(self) -> None:
+        write(self.root / NOTES / "plans/completed/open_shift.md", "x\n")
+        for text, want in (("struct T {\n    pub(crate) open_shift: u8,\n}\n", leak_check.EXIT_OK),
+                           ("// open_shift: the second step\n", leak_check.EXIT_HITS)):
+            with self.subTest(text=text):
+                crate = self.repo(("src/a.rs", text), ("src/b.rs", 'const Q: &str = "open_shift";\n'))
+                self.assertEqual(run(str(crate))[0], want)
+
+    def test_public_names_let_only_the_bare_name_through(self) -> None:
+        write(self.root / NOTES / "plans/completed/vendor_engine.md", "x\n")
+        crate = self.repo(("CHANGELOG.md", "The service `vendor_engine` keeps its name.\n"),)
+        self.assertEqual(run(str(crate))[0], leak_check.EXIT_HITS)
+        write(crate / NOTES / "leak-check.toml", 'public_names = ["vendor_engine"]\n')
+        code, out = run(str(crate), "--plans", str(self.root / NOTES / "plans"))
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        write(crate / "docs.md", "see vendor_engine.md\n")
+        self.assertEqual(run(str(crate), "--plans", str(self.root / NOTES / "plans"))[0], leak_check.EXIT_HITS)
+
     def test_a_planning_tools_own_words_are_not_hits(self) -> None:
         sub_plan = "sub-" + "plan"
         crate = self.repo(("a.md", "For a %s, its %s plan comes first. Write `%s Q1`, or %s Q1 \u2026\n"

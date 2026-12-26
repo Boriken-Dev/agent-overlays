@@ -68,6 +68,12 @@ The classes are ``.agents path``, ``'Phase N'``, ``decision id``,
 ``plan basename`` and ``plan label``; any other name is exit 2. Exempted hits
 are still counted per file (``EXEMPT <file>: N <class>``).
 
+A plan's bare name is no hit when the tree itself uses it: a file or folder, a definition or field in code, a
+package its manifests or lock files name. ``public_names`` adds the rest, such as a vendor's library a plan was
+named after; the plan's file name (``<name>.md``) stays a hit::
+
+    public_names = ["vendor_engine"]
+
 Opt-in: ``allow_model_coauthor``
 --------------------------------
 Every attribution is a hit unless the same file says otherwise::
@@ -460,10 +466,16 @@ def harvest_plan_names(plans_dir: Path) -> tuple[set[str], set[str]]:
     return distinctive, generic
 
 
+#: Manifests and lock files: a package one names, outside a comment, is a public name of the tree.
+PACKAGE_LISTS = frozenset(("Cargo.toml", "Cargo.lock", "package.json", "package-lock.json", "pubspec.yaml",
+                           "pubspec.lock", "pyproject.toml", "uv.lock", "requirements.txt"))
+
+
 def own_identifiers(repo: Path, files: list[str], names: set[str]) -> set[str]:
     """Those of `names` the tree itself uses, as a file or directory name (`-` and `_` alike: the crate in
-    `my-parser/` is `my_parser` in code) or a definition in code, with or without the repository's name in
-    front: citing one bare is naming that thing, not the plan."""
+    `my-parser/` is `my_parser` in code), a package its manifests or lock files name, or a definition in code
+    (a field at the start of its line included), with or without the repository's name in front: citing one
+    bare is naming that thing, not the plan."""
     bare = {n for n in names if not n.endswith(".md")}
     if not bare:
         return set()
@@ -472,11 +484,23 @@ def own_identifiers(repo: Path, files: list[str], names: set[str]) -> set[str]:
     prefix, name = ("|".join(map(re.escape, some)) for some in (own_names(repo), sorted(bare)))
     defines = re.compile(r"\b(?:def|fn|class|struct|enum|trait|mod|function|const|static|let|var|type)\s+"
                          r"(?:(?:%s)_)?(%s)\b" % (prefix, name))
+    field = re.compile(r"^[ \t]*(?:pub(?:\([^)\n]*\))?[ \t]+)?(%s)[ \t]*:(?!:)" % name, re.M)
+    spelt = {n.replace("-", "_"): n for n in bare}
+    package = re.compile(r"(?<![\w-])(%s)(?![\w-])" % "|".join(re.escape(n).replace(r"\-", "_").replace("_", "[-_]")
+                                                              for n in sorted(spelt, key=len, reverse=True)))
     for rel in files:
+        if rel.rsplit("/", 1)[-1] in PACKAGE_LISTS:
+            try:
+                lines = (repo / rel).read_text(encoding="utf-8").splitlines()
+            except (UnicodeDecodeError, OSError):
+                continue
+            found.update(spelt[m.replace("-", "_")] for line in lines for m in package.findall(line.split("#")[0]))
+            continue
         if rel.endswith((".md", ".txt", ".rst")):
             continue
         try:
-            found.update(defines.findall((repo / rel).read_text(encoding="utf-8")))
+            text = (repo / rel).read_text(encoding="utf-8")
+            found.update(defines.findall(text), field.findall(text))
         except (UnicodeDecodeError, OSError):
             continue
     return found
@@ -673,6 +697,16 @@ def load_allow_model_coauthor(repo: Path) -> bool:
     if not isinstance(value, bool):
         raise UsageError("%s: `allow_model_coauthor` must be true or false" % path)
     return value
+
+
+def load_public_names(repo: Path) -> set[str]:
+    """`public_names` of the repository's private `.agents/leak-check.toml`: plan names that are also the name of
+    something public its text has to say (a vendor's library). Only the bare name is let through, never `<name>.md`."""
+    data, path = _read_exemptions_file(repo)
+    names = data.get("public_names", [])
+    if not isinstance(names, list) or not all(isinstance(x, str) and x and not x.endswith(".md") for x in names):
+        raise UsageError("%s: `public_names` must be a list of names without `.md`" % path)
+    return set(names)
 
 
 def load_exemptions(repo: Path) -> tuple[set[str], Path | None]:
@@ -1235,6 +1269,7 @@ class LeakCheck(LoggingArgs, Cmd):
         try:
             self._exempt, self._exempt_path = load_exemptions(repo)
             self._allow_coauthor = load_allow_model_coauthor(repo)
+            public = load_public_names(repo)
         except UsageError as exc:
             print("exempt:   UNUSABLE -- %s" % exc, file=sys.stderr)
             return EXIT_USAGE
@@ -1263,6 +1298,7 @@ class LeakCheck(LoggingArgs, Cmd):
             used = own_identifiers(repo, enumerate_files(repo)[0], distinctive) if distinctive else set()
         except CannotCheck:
             used = set()  # reported by the tree scan
+        used |= public & distinctive
         distinctive = (distinctive - used) | {name + ".md" for name in used}
 
         if self.commits_only:
