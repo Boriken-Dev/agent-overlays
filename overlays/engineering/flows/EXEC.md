@@ -65,6 +65,9 @@ public-facing text runs `leak-check <repo>`
 - Every image to be published is looked at, not sampled.
 - A check that reports PASS is trusted only after it has been seen to FAIL on a
   planted bad case (a positive control).
+- A headless browser plays sound through the real speakers. Launch Chromium-based
+  browsers with `--mute-audio` and set Firefox's `media.volume_scale` preference to
+  `0.0`, and say so in every executor brief that plays media.
 - Performance claims need baseline and final evidence. Unrun checks are
   "implemented, unverified", never complete.
 
