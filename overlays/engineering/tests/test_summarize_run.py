@@ -101,3 +101,10 @@ def test_the_child_keeps_the_callers_git_config_environment(tmp_path, capsys, mo
                     cwd=tmp_path)
     assert code == 0, out
     assert (tmp_path / "x.log").read_text(encoding="utf-8").strip() == "Env Probe"
+
+
+def test_the_logs_directory_is_made_before_the_command_runs(tmp_path, capsys):
+    program = "import os; print(os.path.isdir(os.path.join('logs', 'deep')))"
+    code, out = run(capsys, "-o", "logs/deep/x.log", "--", sys.executable, "-c", program, cwd=tmp_path)
+    assert code == 0, out
+    assert (tmp_path / "logs" / "deep" / "x.log").read_text(encoding="utf-8").strip() == "True"

@@ -77,6 +77,13 @@ class SummarizeRun(LoggingArgs, Cmd):
             raise SystemExit("error: no command given (put it after --)")
         shown = " ".join(cmd)
 
+        if self.output:
+            try:
+                Path(self.output).parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                print("=== FAIL (exit %d): %s" % (EXIT_NOT_STARTED, shown))
+                print("=== could not create the log's directory: %s" % exc)
+                return EXIT_NOT_STARTED
         try:
             proc = subprocess.run(
                 self._resolve(cmd), capture_output=True, stdin=subprocess.DEVNULL,
