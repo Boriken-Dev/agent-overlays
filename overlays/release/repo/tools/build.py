@@ -2058,7 +2058,8 @@ def deps_refresh(ctx: Ctx, args: argparse.Namespace) -> int:
     for change in changes:
         print(change)
     source = run_git("rev-parse", "--short=8", "HEAD", cwd=ctx.root)
-    run_git("add", "-A", "--", *[g for g in generated if (deps / g).exists()], cwd=deps)
+    # -f: a vendored crate's own .gitignore must not leave out a file its checksums list.
+    run_git("add", "-A", "-f", "--", *[g for g in generated if (deps / g).exists()], cwd=deps)
     committed = bool(run_git("diff", "--cached", "--name-only", cwd=deps))
     if committed:
         body = "\n".join(changes) if len(changes) <= 40 else f"{len(changes)} files changed."

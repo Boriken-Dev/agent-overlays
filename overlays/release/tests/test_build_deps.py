@@ -1182,6 +1182,25 @@ def test_refresh_without_a_pin_says_current_when_nothing_changed(build, registry
     assert len(fetched) == 1
 
 
+def test_refresh_commits_a_vendored_file_an_ignore_rule_names(build, registry, tmp_path, monkeypatch):
+    """The crate ships a .gitignore naming its Cargo.lock; vendoring drops that file, and the same rule from
+    any other source (here the clone's own excludes) must not leave the listed Cargo.lock out either."""
+    root, checksum, _ = registry
+    body = crate_archive(
+        "dep-1.2.3",
+        {"Cargo.toml": b"[package]\nname = \"dep\"\n", "src/lib.rs": b"", ".gitignore": b"Cargo.lock\n", "Cargo.lock": b""},
+    )
+    monkeypatch.setattr(build, "fetch", lambda url: body)
+    lock = root / "Cargo.lock"
+    lock.write_text(lock.read_text(encoding="utf-8").replace(checksum, build.sha256(body)), encoding="utf-8")
+    ctx_for(build, root)
+    commit_all(root)
+    (root / ".git" / "info" / "exclude").write_text("Cargo.lock\n", encoding="utf-8")
+    build.main(["--root", str(root), "deps", "init"])
+    assert build.main(["--root", str(root), "deps", "refresh"]) == 0
+    assert "crates/dep-1.2.3/Cargo.lock" in git(tmp_path / "main-deps", "ls-files").split("\n")
+
+
 # --- several vendor folders, manifest format 2, an item vendor -----------------------------------------------------
 
 
