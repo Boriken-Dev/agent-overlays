@@ -797,7 +797,7 @@ class PlansStore:
                 sub_dir = base / entry.stem
                 if sub_dir.is_dir() and sub_dir.name not in tuple(STATUS_DIRS.values()) + ("reviews",):
                     for sub in sorted(sub_dir.glob("*.md")):
-                        if sub.name.lower() in _NOT_PLANS:
+                        if sub.name.lower() in _NOT_PLANS or sub.name.startswith("_"):
                             continue
                         found.append(Plan.load(sub, "%s/%s" % (entry.stem, sub.stem), default_status=plan.status, folder_status=plan.folder_status))
             elif entry.is_dir():

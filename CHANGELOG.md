@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- engineering: `plans` skips a `_` extra of a plan in the old `<name>.md` plus `<name>/` layout too, so `validate` does not fail it as a sub-plan.
 - engineering: `plans migrate`, `set`, `edit` and the status verbs no longer drop or cut a `Status:` or `Executor:` line that says more than a value or runs over several lines, no longer join blank lines elsewhere in the body, and refuse to rewrite a frontmatter value that runs over several lines.
 - engineering: `plans --dir` finds the plans of a project or `.agents` folder it is given, not only of the plans folder itself.
 - engineering: a sub-plan closed or parked on its own shows as done or on-hold, instead of its parent's status.

@@ -653,3 +653,13 @@ def test_a_frontmatter_the_tool_cannot_keep_is_refused_and_left_alone(store):
     res = store.migrate()
     assert path.read_bytes() == before
     assert [line.split(":")[0] for line in res["skipped"]] == ["rdp"]
+
+
+def test_extras_with_a_leading_underscore_are_not_sub_plans(store):
+    write_plan(store.root / "ready" / "flat.md", "Executor: code\n")
+    (store.root / "ready" / "flat").mkdir()
+    (store.root / "ready" / "flat" / "_design.md").write_bytes(b"# A design note\n")
+    made = store.add("epic", phases=["one"], complex_dir=True)
+    (made.path.parent / "_matrix.md").write_bytes(b"# A matrix\n")
+    assert sorted(p.name for p in store.all()) == ["epic", "flat"]
+    assert store.require("flat").problems() == []
