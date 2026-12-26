@@ -48,28 +48,31 @@ header states the order once.
 
 ## Non-default settings
 
-A default is the safe choice; choosing otherwise is configuration, not an
-exception.
+A setting has a sane default and no floor: any value that means something is
+accepted, and choosing it is configuration, not an exception. A profile is a
+named set of defaults. What is acceptable is for the user or the application
+to decide, from the values.
 
-- **A library reports every setting looser than its default as data**:
+- **A library reports every setting other than its default as data**:
   `non_defaults() -> Vec<NonDefault>`, each `NonDefault { setting, value,
-  default }`, on the builder and on what it built. (**house**) Where the
-  settings are a described type, the list comes from the schema's
+  default }`, on the builder and on what it built. `setting` is the key path
+  and `value` is what the user set; the report never judges it. (**house**)
+  Where the settings are a described type, the list comes from the schema's
   `default`, not from a comparison kept by hand.
 - **It logs one at `debug` at most, never `warn`**: only the application
   knows whether it was asked for
   ([APPLICATION.md](../specialized/APPLICATION.md), "Non-default settings").
 - **A setting the platform cannot honour is never silently ignored**: it is
-  an error when it is stricter than the default, else reported as not
-  applied (`not_applied()`, **house**), so configured-and-applied and
+  reported as not applied (`not_applied()`, **house**), or is an error where
+  the profile in force says to refuse, so configured-and-applied and
   configured-and-not are told apart.
 - **A guard that refuses or forces a setting stays only where it protects
   something concrete**, named in its doc comment: another local user taking
   over a socket, a password crossing the network in the clear. One that
   protects nothing is a plain option. Refusing a meaningless value (a zero
   timeout) is validation, not a guard.
-- **No "weaken" in public names, docs, logs or UI**: a setting is default or
-  non-default.
+- **No "weaken", "weaker" or "looser" in public names, docs, logs or UI**: a
+  setting is default or non-default.
 
 ## Environment variables
 
@@ -129,8 +132,8 @@ exception.
 ## Tests
 
 - Each setting is tested at every level of the precedence order.
-- Each looser setting appears in `non_defaults()`, and the defaults report
-  none.
+- Each setting set to another value appears in `non_defaults()` with that
+  value, and the defaults report none.
 - A test that needs a variable passes it to the code under test as an
   argument or runs a child process with it set; it does not mutate the test
   process's environment.

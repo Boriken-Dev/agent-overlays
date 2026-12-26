@@ -144,7 +144,7 @@ scratch/  tmp/  __pycache__/  .*/  *.local.*  local.env  **/logs/*.txt
 - On a store that already has a `.gitignore`, the deny-all block goes **above** its
   rules, so a rule the store already has wins over the block.
 
-**Weakening it**: `AGENTS_STORE_IGNORE=allow-all` writes the earlier block instead, which
+**Changing it**: `AGENTS_STORE_IGNORE=allow-all` writes the earlier block instead, which
 keeps every file it does not list (hidden files and directories, the throwaway
 directories and the local overrides are still left out), and each sync that writes it
 logs that. An unknown value is an error.
