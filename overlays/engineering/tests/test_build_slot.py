@@ -722,3 +722,51 @@ def test_a_ticket_being_read_is_still_removed(slot_dir):
     slot.acquire(command=False)
     assert closed == [True]
     assert tickets(slot_dir) == []
+
+
+def test_a_caller_marked_front_goes_before_earlier_ordinary_waiters(slot_dir, monkeypatch):
+    monkeypatch.delenv(_slots.FRONT_VARIABLE, raising=False)
+    slot = _slots.Slot(_slots.SlotConfig(dir=slot_dir), lister=lambda: [], say=lambda m: None)
+    ordinary = slot.take_ticket()
+    slot.front = True
+    first = slot.take_ticket()
+    later_front = slot.take_ticket()
+    try:
+        assert slot.ahead_of(first) == 0
+        assert slot.ahead_of(later_front) == 1
+        assert slot.ahead_of(ordinary) == 2
+    finally:
+        for ticket in (ordinary, first, later_front):
+            ticket.unlink()
+
+
+def test_the_front_variable_marks_a_child_of_the_gate(slot_dir, monkeypatch):
+    slot = _slots.Slot(_slots.SlotConfig(dir=slot_dir), lister=lambda: [], say=lambda m: None)
+    ordinary = slot.take_ticket()
+    monkeypatch.setenv(_slots.FRONT_VARIABLE, "1")
+    child = slot.take_ticket()
+    try:
+        assert slot.ahead_of(child) == 0 and slot.ahead_of(ordinary) == 1
+    finally:
+        ordinary.unlink()
+        child.unlink()
+
+
+def test_the_cpu_patience_counts_from_entering_the_queue(slot_dir, real_floors, monkeypatch):
+    """A caller that waited its patience behind others is not held by the CPU again at the head."""
+    monkeypatch.setenv("BUILD_SLOT_MAX_LOAD_WAIT_S", "0.2")
+    slot, _ = gated_slot(slot_dir, [resources(load=24.0, cores=12)], builds=["cargo"])
+    blocker = slot.take_ticket()
+    released = []
+
+    def release_later():
+        time.sleep(0.3)
+        blocker.unlink()
+        released.append(time.monotonic())
+
+    thread = threading.Thread(target=release_later)
+    thread.start()
+    assert slot.acquire(max_wait=30, every=0.01, command=False) == ["cargo"]
+    admitted = time.monotonic()
+    thread.join()
+    assert admitted - released[0] < 0.15

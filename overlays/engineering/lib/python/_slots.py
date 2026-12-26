@@ -48,6 +48,11 @@ DEFAULT_LOCK_EVERY = 20
 GATE_STALE_SECONDS = 30
 EXIT_NOT_STARTED = 127
 TICKET = re.compile(r"\d{20}-(\d+)")
+#: A caller marked to go first (`Slot.front`, or this variable set to 1) dates its ticket this much earlier, so it
+#: sorts before every ordinary one and still by arrival among its kind. The gate marks its later steps: one gate runs
+#: at a time and it already waited its turn, so its steps must not each go to the back while it holds the gate lock.
+FRONT_VARIABLE = "BUILD_SLOT_FRONT"
+FRONT_OFFSET_NS = 10 ** 18
 #: How long removing a ticket is retried: Windows refuses while another caller is reading it.
 TICKET_REMOVE_SECONDS = 2.0
 #: What a heavy build needs before it may start: {name of the file in <dir>: (environment variable, default)}.
@@ -406,11 +411,16 @@ class Slot:
 
     # -- the queue --------------------------------------------------------------------------------------------
 
+    #: Whether this caller's tickets go to the front of the queue (see `FRONT_OFFSET_NS`).
+    front = False
+
     def take_ticket(self) -> Path:
         """This caller's place in line: a file whose name sorts by arrival."""
         queue = self.config.queue
         queue.mkdir(parents=True, exist_ok=True)
         pid, arrived = os.getpid(), time.time_ns()
+        if self.front or os.environ.get(FRONT_VARIABLE) == "1":
+            arrived -= FRONT_OFFSET_NS
         line = f"{pid} {process_start(pid) or '?'}\n"
         while True:
             ticket = queue / f"{arrived:020d}-{pid}"
