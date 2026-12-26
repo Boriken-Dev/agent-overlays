@@ -301,3 +301,17 @@ def test_the_command_line_pub_lock_and_fix_utf8(tmp_path, capsys):
     stray = put(tmp_path, "", "s.md", raw=b"caf\xe9\n")
     assert run("fix-utf8", stray) == 0
     assert stray.read_bytes() == "café\n".encode("utf-8")
+
+
+def test_fix_utf8_reads_stray_bytes_as_windows_1252(tmp_path):
+    path = put(tmp_path, "", raw=b"a \x97 b \xed\n")
+    assert _merge.fix_utf8(path) == [0x97, 0xED]
+    assert path.read_bytes() == "a \u2014 b \u00ed\n".encode("utf-8")
+
+
+@pytest.mark.parametrize("raw", [b"a \x81\n", b"a \xc2\x97 \xe9\n"])
+def test_fix_utf8_never_writes_a_c1_control(tmp_path, raw):
+    path = put(tmp_path, "", raw=raw)
+    with pytest.raises(_merge.MergeError, match="control character"):
+        _merge.fix_utf8(path)
+    assert path.read_bytes() == raw

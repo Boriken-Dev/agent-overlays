@@ -182,11 +182,11 @@ Runs a command while holding the gate lock, waiting for it like the other gates.
 
 | Command | Does |
 | --- | --- |
-| `union FILE...` | Resolves every conflict by keeping HEAD's side, then the incoming lines it lacks; stray Latin-1 bytes are read as such and the file written as UTF-8; a line without a letter or digit (a brace, a blank) is structure and never dropped |
+| `union FILE...` | Resolves every conflict by keeping HEAD's side, then the incoming lines it lacks; stray Windows-1252 bytes are read as such and the file written as UTF-8; a line without a letter or digit (a brace, a blank) is structure and never dropped |
 | `show FILE` | Prints, for each conflict, the word-level differences between its sides |
 | `pub-lock OURS THEIRS OUT` | Merges two `pubspec.lock` files package by package |
 | `dupes FILE...` | Lists lines that start like a nearby line (what a union leaves when both sides of a changed paragraph were kept); exit 1 if any |
-| `fix-utf8 FILE...` | Turns bytes that are not UTF-8 into the Latin-1 characters they were |
+| `fix-utf8 FILE...` | Turns bytes that are not UTF-8 into the Windows-1252 characters they were; a file that would hold a C1 control is refused |
 | `rows FILE` | Merges Markdown table rows keyed by the first cell |
 | `both-blocks FILE` | Both sides appended a brace block before the same closing lines: keeps both, closing the first; any other conflict is refused and left as it is |
 | `continue [-C DIR] [--rounds 40]` | Continues a rebase or cherry-pick, resolving each conflicted path by the first `[merge] rules` entry whose `path` glob matches |

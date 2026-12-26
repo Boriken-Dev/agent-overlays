@@ -1,10 +1,10 @@
 """`merge` -- resolve merge conflicts without losing text.
 
-    merge union FILE...          keep HEAD's side, then the incoming lines it lacks; Latin-1 bytes read as such
+    merge union FILE...          keep HEAD's side, then the incoming lines it lacks; Windows-1252 bytes read as such
     merge show FILE              the word-level differences between the sides of each conflict
     merge pub-lock OURS THEIRS OUT   merge two pubspec.lock files package by package
     merge dupes FILE...          lines that start like a nearby line (what a union leaves); exit 1 if any
-    merge fix-utf8 FILE...       bytes that are not UTF-8 become the Latin-1 characters they were
+    merge fix-utf8 FILE...       bytes that are not UTF-8 become the Windows-1252 characters they were
     merge rows FILE              keep HEAD's table rows, add incoming rows whose first cell is new
     merge both-blocks FILE       both sides appended a brace block: keep both, else refuse
     merge continue [--rounds N]  continue a rebase or cherry-pick, resolving by rule

@@ -1,7 +1,8 @@
 """Conflict resolvers and the rebase or cherry-pick loop that applies them by rule.
 
 Every resolver keeps both sides of what both sides added and refuses to leave a marker behind. Text is read as
-bytes: a byte that is not UTF-8 is taken as the Latin-1 character it was written as, and the result is UTF-8.
+bytes: a byte that is not UTF-8 is taken as the Windows-1252 character it was written as, and the result is UTF-8;
+a file that would hold a C1 control is not written.
 
 `continue_pick` walks a rebase or cherry-pick: each conflicted path takes the first `[merge] rules` entry whose
 `path` glob matches; a path no rule matches stops the loop, naming it, before anything is staged.
@@ -24,6 +25,7 @@ import agent_tools as at
 
 OPEN, MID, CLOSE = "<<<<<<< ", "=======", ">>>>>>> "
 MARKER = re.compile(r"^(<<<<<<< |=======\r?$|>>>>>>> )", re.MULTILINE)
+C1 = re.compile(r"[\x80-\x9f]")
 PREFIX = 60  # characters a line must share with a nearby one to count as the same paragraph
 WINDOW = 3  # how many following lines are compared
 HOWS = ("union", "rows", "both-blocks", "pub-lock", "ours-then-run")
@@ -34,20 +36,29 @@ class MergeError(Exception):
 
 
 def read_text(path: Path) -> tuple[str, list[int]]:
-    """The file as text, and the byte values that were not UTF-8 (read as the Latin-1 characters they were)."""
+    """The file as text, and the byte values that were not UTF-8 (read as the Windows-1252 characters they were;
+    the five it leaves undefined stay C1 controls, which `write_text` refuses)."""
     text = path.read_bytes().decode("utf-8", errors="surrogateescape")
     bad: list[int] = []
     out = []
     for char in text:
         if 0xDC80 <= ord(char) <= 0xDCFF:
             bad.append(ord(char) - 0xDC00)
-            out.append(chr(ord(char) - 0xDC00))
+            byte = bytes([ord(char) - 0xDC00])
+            try:
+                out.append(byte.decode("cp1252"))
+            except UnicodeDecodeError:
+                out.append(chr(byte[0]))
         else:
             out.append(char)
     return "".join(out), bad
 
 
 def write_text(path: Path, text: str) -> None:
+    found = C1.search(text)
+    if found:
+        line = text.count("\n", 0, found.start()) + 1
+        raise MergeError(f"{path}: line {line} would hold the control character U+{ord(found[0]):04X}; not written")
     path.write_bytes(text.encode("utf-8"))
 
 
@@ -198,7 +209,7 @@ def dupes(path: Path) -> list[str]:
 
 
 def fix_utf8(path: Path) -> list[int]:
-    """Rewrite bytes that are not UTF-8 as the Latin-1 characters they were written as; the bytes found."""
+    """Rewrite bytes that are not UTF-8 as the Windows-1252 characters they were written as; the bytes found."""
     text, bad = read_text(path)
     if bad:
         write_text(path, text)
