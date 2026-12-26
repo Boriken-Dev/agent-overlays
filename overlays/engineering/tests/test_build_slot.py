@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -241,8 +242,9 @@ def test_the_gate_lock_writes_a_holder_file_and_removes_it_first(tmp_path):
     path = tmp_path / "canoa_gate.lock"
     lock = _slots.GateLock(path, "label")
     lock.acquire()
-    text = (path / "holder").read_text(encoding="utf-8")
-    assert text.startswith(f"label pid {os.getpid()} ") and text.endswith("Z\n")
+    text = (path / "holder").read_text(encoding="utf-8").splitlines()[0]
+    assert text.startswith(f"label pid {os.getpid()} ") and text.endswith("Z")
+    assert lock.holder() == text
     lock.release()
     assert not path.exists()
 
@@ -357,3 +359,83 @@ def test_the_old_script_and_the_new_command_run_at_once_on_one_slot_directory(sl
     assert slot.run([sys.executable, "-c", "pass"], every=0.2, settle=0, poll=0.1) == 0
     assert first.wait(timeout=60) == 0
     assert not (slot_dir / "gate").exists()
+
+
+# --- a lock whose holder is gone -------------------------------------------------------------------------------
+
+
+def leave_lock(tmp_path, path):
+    """A process takes the gate lock and dies holding it."""
+    script = tmp_path / "leave_lock.py"
+    script.write_text(
+        "import os, pathlib, sys\nsys.path.insert(0, %r)\nimport _slots\n"
+        "_slots.GateLock(pathlib.Path(sys.argv[1]), 'gone').acquire()\nos._exit(0)\n"
+        % str(Path(_slots.__file__).parent), encoding="utf-8")
+    subprocess.run([sys.executable, str(script), str(path)], check=True)
+    assert (path / "holder").is_file()
+
+
+def test_the_gate_lock_of_a_dead_process_is_taken_over_and_said(tmp_path):
+    path = tmp_path / "gate.lock"
+    leave_lock(tmp_path, path)
+    messages = []
+    lock = _slots.GateLock(path, "next", every=0.05, say=messages.append)
+    lock.acquire(max_wait=20)
+    assert lock.holder().startswith(f"next pid {os.getpid()} ")
+    assert any("taking it over" in m and "gone pid" in m for m in messages)
+    assert not Path(str(path) + ".takeover").exists()
+    lock.release()
+    assert not path.exists()
+
+
+def test_a_reused_pid_does_not_keep_the_lock(tmp_path):
+    """The holder's pid now belongs to a process that started at another time (this one stands in for it)."""
+    if not (os.name == "nt" or sys.platform.startswith("linux")):
+        pytest.skip("this platform does not give a process's start time")
+    path = tmp_path / "gate.lock"
+    lock = _slots.GateLock(path, "old")
+    lock.acquire()
+    lines = (path / "holder").read_text(encoding="utf-8").splitlines()
+    lines[1] = lines[1].split("start=")[0] + "start=1"
+    (path / "holder").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    other = _slots.GateLock(path, "new", every=0.05, say=lambda m: None)
+    other.acquire(max_wait=20)
+    assert other.holder().startswith("new pid")
+    other.release()
+
+
+def test_a_live_holder_keeps_the_lock(tmp_path):
+    path = tmp_path / "gate.lock"
+    first = _slots.GateLock(path, "first")
+    first.acquire()
+    with pytest.raises(TimeoutError, match="first pid"):
+        _slots.GateLock(path, "second", every=0.05, say=lambda m: None).acquire(max_wait=0.3)
+    first.release()
+
+
+def test_a_dead_pid_a_shell_wrote_is_judged_by_the_platform(tmp_path):
+    """Git Bash on Windows writes an MSYS pid, which names no Windows process while its shell still runs."""
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    path = tmp_path / "gate.lock"
+    path.mkdir()
+    (path / "holder").write_text(f"shell pid {gone.pid} 2026-01-01T00:00:00Z\n", encoding="utf-8")
+    messages = []
+    lock = _slots.GateLock(path, "new", every=0.05, say=messages.append)
+    if os.name == "nt":
+        with pytest.raises(TimeoutError):
+            lock.acquire(max_wait=0.3)
+        assert any("ps -ef" in m for m in messages)
+    else:
+        lock.acquire(max_wait=20)
+        lock.release()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process access")
+def test_a_process_that_may_not_be_opened_is_alive(monkeypatch):
+    kernel = types.SimpleNamespace(OpenProcess=lambda *args: 0)
+    monkeypatch.setattr(_slots, "_kernel32", lambda: kernel)
+    monkeypatch.setattr(_slots.ctypes, "get_last_error", lambda: 5)
+    assert _slots.alive(1234) is True
+    monkeypatch.setattr(_slots.ctypes, "get_last_error", lambda: 87)
+    assert _slots.alive(1234) is False

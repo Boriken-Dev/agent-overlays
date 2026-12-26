@@ -109,7 +109,8 @@ this machine. With no command it only waits for a slot.
 ### `gate run WORKTREE [--step NAME]... [--out DIR] [--fail-fast] [--full] [--base REF] [--plan]`
 
 Runs `[gate] steps`. Refuses a tree in the middle of a rebase, merge or cherry-pick or with unmerged paths. Takes the
-gate lock (`[gate] lock`, a `mkdir` lock with a `holder` file inside; it waits, naming the holder), runs each step through
+gate lock (`[gate] lock`, a `mkdir` lock with a `holder` file inside; it waits, naming the holder, and takes over the
+lock of a holder that is no longer running), runs each step through
 `summarize-run` (and `build-slot` when `slot = true`), prints `PASS name`, `FAIL name` or `SKIP name`, checks the
 `restore` files out again and releases the lock. A step with `when` runs only when a changed path against `REMOTE/MAIN`
 matches one of its globs (every step runs when that ref does not exist). Each step's log and verdict are in `--out`

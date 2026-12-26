@@ -25,6 +25,9 @@ When the overlay's `[scripts]` launcher is on `PATH`, invoke `gate` directly.
 - **Holder pid.** The holder's pid belongs to the process that took the lock. A gate started from Python records a
   Windows pid. A shell script under Git Bash records an MSYS pid, which `tasklist` and `Get-Process` do not show.
   Look it up with Git Bash's `ps -ef` before calling a lock stale. Never remove a lock you do not hold.
+- **A dead holder.** A waiting caller takes over a lock whose holder is no longer running (a killed gate) and says so;
+  a pid reused by another process counts as gone, by its start time. The lock of a shell script is taken over by itself
+  only off Windows: on Windows its MSYS pid cannot be judged, so the wait names it for you to check.
 - **Waiting in the background.** `gate` waits in the foreground and nothing tells a caller when a detached gate
   ends. An agent that starts one in the background arms something that wakes it: the task's own completion notice,
   or a watcher that stays silent until the lock is taken or a `PASS`/`FAIL` line appears. A watcher that reports

@@ -9,7 +9,8 @@ State on disk, written the same way by every version of this tool, so old and ne
 
     <dir>/limit      one integer, read on every check (<dir> is $LOCALAPPDATA/build_slot, else ~/build_slot)
     <dir>/gate/pid   the gate directory and the pid of the caller that holds it
-    <lock>/holder    "<label> pid <pid> <UTC time>", removed before the lock directory
+    <lock>/holder    "<label> pid <pid> <UTC time>", removed before the lock directory; this tool adds a second
+                     line, "native=<os.name> start=<process start time>", saying the pid is one of this system's
 
 Standard library only.
 """
@@ -20,6 +21,7 @@ import csv
 import ctypes
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -166,6 +168,15 @@ def wsl_builds(config: SlotConfig) -> list[str]:
     return found
 
 
+def _kernel32() -> Any:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel.GetProcessTimes.argtypes = [ctypes.c_void_p] * 5
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    return kernel
+
+
 def alive(pid: int) -> bool:
     # os.kill(pid, 0) sends CTRL_C_EVENT on Windows, so ask the process table instead.
     if os.name != "nt":
@@ -176,14 +187,33 @@ def alive(pid: int) -> bool:
             return True
         except OSError:
             return False
-    kernel = ctypes.windll.kernel32
+    kernel = _kernel32()
     handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
-        return False
+        return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: it is there, and not ours to open
     code = ctypes.c_ulong()
     ok = kernel.GetExitCodeProcess(handle, ctypes.byref(code))
     kernel.CloseHandle(handle)
     return bool(ok) and code.value == 259  # STILL_ACTIVE
+
+
+def process_start(pid: int) -> str | None:
+    """When the process started, in the system's own units; None where that cannot be read. Two processes that
+    had the same pid differ in it."""
+    if os.name != "nt":
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            return stat.rsplit(")", 1)[1].split()[19]
+        except (OSError, IndexError):
+            return None
+    kernel = _kernel32()
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    times = [ctypes.c_ulonglong() for _ in range(4)]
+    ok = kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times))
+    kernel.CloseHandle(handle)
+    return str(times[0].value) if ok else None
 
 
 def _say(text: str) -> None:
@@ -346,18 +376,77 @@ def lock_path(config: Any) -> Path:
 
 
 class GateLock:
-    """A `mkdir` lock with a `holder` file, compatible with the shell scripts that took it before."""
+    """A `mkdir` lock with a `holder` file, compatible with the shell scripts that took it before. A lock whose
+    holder is no longer running is taken over."""
 
     def __init__(self, path: Path, label: str, *, every: float = DEFAULT_LOCK_EVERY,
                  say: Callable[[str], None] = _say):
         self.path, self.label, self.every, self.say = Path(path), label, every, say
         self.held = False
+        self._warned = ""
+
+    def _holder_lines(self) -> list[str]:
+        try:
+            return (self.path / "holder").read_text(encoding="utf-8").strip().splitlines()
+        except (OSError, UnicodeDecodeError):
+            return []
 
     def holder(self) -> str:
+        lines = self._holder_lines()
+        return lines[0] if lines else "(unknown)"
+
+    def _dead_holder(self) -> str:
+        """Why the holder is gone, or "" while it may be running (or no holder is written yet)."""
+        lines = self._holder_lines()
+        found = re.findall(r"\bpid (\d+)\b", lines[0]) if lines else []
+        if not found:
+            return ""
+        pid = int(found[-1])
+        mark = re.match(r"native=(\S+) start=(\S+)$", lines[1]) if len(lines) > 1 else None
+        if mark and mark.group(1) != os.name:
+            return ""  # another system's pid says nothing here
+        if not alive(pid):
+            if mark or os.name != "nt":
+                return f"its holder ({lines[0]}) is not running"
+            # Git Bash writes an MSYS pid, which no Windows process has while its shell still runs.
+            if self._warned != lines[0]:
+                self._warned = lines[0]
+                self.say(f"the gate lock {self.path}: no Windows process {pid}; a shell script's MSYS pid looks "
+                         f"the same, so check `ps -ef` in Git Bash and remove the lock if it is gone")
+            return ""
+        started = process_start(pid) if mark and mark.group(2) != "?" else None
+        if started is not None and started != mark.group(2):
+            return f"its holder ({lines[0]}) is not running (pid {pid} now belongs to another process)"
+        return ""
+
+    def _take_over(self) -> bool:
+        """Remove a dead holder's lock. One caller at a time, and the holder is read again inside, so a caller
+        that saw the old holder cannot remove the lock a new one has just made."""
+        guard = Path(str(self.path) + ".takeover")
         try:
-            return (self.path / "holder").read_text(encoding="utf-8").strip() or "(unknown)"
+            guard.mkdir()
+        except FileExistsError:
+            try:
+                if time.time() - guard.stat().st_mtime > GATE_STALE_SECONDS:
+                    guard.rmdir()
+            except OSError:
+                pass
+            return False
+        try:
+            reason = self._dead_holder()
+            if not reason:
+                return False
+            self.say(f"the gate lock {self.path}: {reason}: taking it over")
+            (self.path / "holder").unlink(missing_ok=True)
+            self.path.rmdir()
+            return True
         except OSError:
-            return "(unknown)"
+            return False
+        finally:
+            try:
+                guard.rmdir()
+            except OSError:
+                pass
 
     def acquire(self, max_wait: float | None = None) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -367,13 +456,17 @@ class GateLock:
                 self.path.mkdir()
                 break
             except FileExistsError:
+                if self._dead_holder() and self._take_over():
+                    continue
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError(f"the gate lock {self.path} is held by {self.holder()}") from None
                 self.say(f"waiting for the gate lock {self.path}: held by {self.holder()}")
                 time.sleep(self.every)
         self.held = True
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        (self.path / "holder").write_text(f"{self.label} pid {os.getpid()} {stamp}\n", encoding="utf-8")
+        pid = os.getpid()
+        (self.path / "holder").write_bytes(
+            f"{self.label} pid {pid} {stamp}\nnative={os.name} start={process_start(pid) or '?'}\n".encode("utf-8"))
 
     def release(self) -> None:
         if not self.held:

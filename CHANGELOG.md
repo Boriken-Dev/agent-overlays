@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - engineering: **Breaking:** closing a plan (`plans status NAME done`) or a record (`records mv` to done, processed and the like) needs evidence: `--commit SHA` on origin's default branch, `--owner "<quote>" --date`, or `--moved-to`. Open progress boxes and `--force` need `--owner`; a record that names a platform, device, live service or CI needs `--verified`; `records add` and `set` no longer set a closing status.
 
+### Fixed
+
+- engineering: the gate lock of a process that is no longer running (a killed `gate`) is taken over, saying so, instead of being waited on forever; a process that may not be opened counts as running.
+
 ### Added
 
 - engineering: `records audit`, a read-only report of closed records without real evidence, uncommitted work and decisions without the owner's word; `gate run` ends with it as a warning.
