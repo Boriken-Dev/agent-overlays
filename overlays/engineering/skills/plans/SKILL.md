@@ -43,6 +43,7 @@ plans list                                        # open and done, with progress
 plans query --select name,status,title,description --where "status='executing'"
 ```
 
+- A complex plan is a folder: `README.md`, and each other `.md` in it is a sub-plan. Name an extra that is not one (a design note) with a leading `_` (`_design.md`), or `validate` fails it as a broken plan.
 - `-p` takes one phase and repeats; several phases in one `-p` become a single checkbox.
 - `--body` / `--body-file` replace the whole body (only with `--whole`, never with `--section`). Change a part with `--section S --set`, `--append` or `--replace`; an unknown section is an error that lists the plan's sections.
 - Section text may not hold a `## ` line (it would start a section); `### ` and lower are fine. `phase-*` need plain numeric phase ids and Progress and the `### Phase` blocks in agreement (`plans validate`); a new or split phase gets a template block to fill.

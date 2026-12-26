@@ -17,7 +17,9 @@ deviation triggers, and never defer a question to execution.
    guidance, Why, observable done-when), `## Verification`, `## Reporting`.
 4. **Right-sized**: split above ~150 lines or for independently executable phases
    with `plans add --complex`: one overall plan and a file per phase or extra.
-   Executors read the overall plan and their assigned phase.
+   Executors read the overall plan and their assigned phase. Every other `.md` in
+   the plan's folder is read as a sub-plan: name an extra that is not one (a design
+   note) with a leading `_` (`_design.md`).
 5. **Evidence**: performance baselines before claims, registry metadata before new
    dependencies, per-item consent for bundled approvals. A plan that breaks a
    documented API names its known consumers (dependents, sibling repos), and its
