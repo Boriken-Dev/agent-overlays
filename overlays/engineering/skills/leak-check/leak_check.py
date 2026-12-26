@@ -461,14 +461,17 @@ def harvest_plan_names(plans_dir: Path) -> tuple[set[str], set[str]]:
 
 
 def own_identifiers(repo: Path, files: list[str], names: set[str]) -> set[str]:
-    """Those of `names` the tree itself uses, as a file or directory name or a definition in code: citing
-    one bare is naming that thing, not the plan."""
+    """Those of `names` the tree itself uses, as a file or directory name (`-` and `_` alike: the crate in
+    `my-parser/` is `my_parser` in code) or a definition in code, with or without the repository's name in
+    front: citing one bare is naming that thing, not the plan."""
     bare = {n for n in names if not n.endswith(".md")}
     if not bare:
         return set()
-    found = {part.split(".")[0] for rel in files for part in rel.split("/")} & bare
-    defines = re.compile(r"\b(?:def|fn|class|struct|enum|trait|mod|function|const|static|let|var|type)\s+(%s)\b"
-                         % "|".join(map(re.escape, sorted(bare))))
+    parts = {part.split(".")[0].replace("-", "_") for rel in files for part in rel.split("/")}
+    found = {name for name in bare if name.replace("-", "_") in parts}
+    prefix, name = ("|".join(map(re.escape, some)) for some in (own_names(repo), sorted(bare)))
+    defines = re.compile(r"\b(?:def|fn|class|struct|enum|trait|mod|function|const|static|let|var|type)\s+"
+                         r"(?:(?:%s)_)?(%s)\b" % (prefix, name))
     for rel in files:
         if rel.endswith((".md", ".txt", ".rst")):
             continue

@@ -1121,6 +1121,27 @@ class PlanNamesThatAreNotCitations(Base):
         code, out = run(str(crate))
         self.assertEqual(code, leak_check.EXIT_HITS, out)
 
+    def test_a_package_folder_names_its_code_in_either_spelling(self) -> None:
+        write(self.root / NOTES / "plans/completed/wide_bridge.md", "x\n")
+        crate = self.repo(("crates/wide-bridge/README.md", "`wide_bridge` re-exports it\n"),)
+        code, out = run(str(crate))
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        write(crate / "docs.md", "see wide_bridge.md\n")
+        code, out = run(str(crate))
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+
+    def test_a_definition_under_the_repositorys_name_is_its_own(self) -> None:
+        write(self.root / NOTES / "plans/completed/schema_check.md", "x\n")
+        text = ("t.rs", 'fn all() { run("schema_check") }\n')
+        crate = self.repo(("src/lib.rs", "\n"), text)
+        named = crate.name.replace("-", "_")
+        write(crate / "src/lib.rs", 'pub extern "C" fn %s_schema_check() {}\n' % named)
+        code, out = run(str(crate))
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        write(crate / "src/lib.rs", 'pub extern "C" fn other_schema_check() {}\n')
+        code, out = run(str(crate))
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+
     def test_a_planning_tools_own_words_are_not_hits(self) -> None:
         sub_plan = "sub-" + "plan"
         crate = self.repo(("a.md", "For a %s, its %s plan comes first. Write `%s Q1`, or %s Q1 \u2026\n"
