@@ -13,8 +13,10 @@ What it looks for
 * ``Phase N`` phrasing: a plan's own structure narrated into shipped text;
 * a decision-log id, bare (``D<nn>``) or as a wiki link;
 * a plan label: ``Plan`` or ``Decision`` followed by a number, ``Design Q``
-  and a number, "parent plan" or "sub-plan";
-* the name of every plan (without ``.md`` when it holds a ``_`` or ``-``) under the nearest private ``plans/`` directory at
+  and a number, or a "parent plan" or "sub-plan" pointed at ("the ...",
+  "see ...", "per ...", in brackets);
+* the name of every plan (without ``.md`` when it holds a ``_`` or ``-`` and the repository neither has a file
+  or directory of that name nor defines it in code) under the nearest private ``plans/`` directory at
   or above the repository, subdirectories included. A distinctive basename is
   a hit; a single generic word is a warning, since a public document may
   legitimately carry that name;
@@ -225,7 +227,10 @@ PHASE_RE = re.compile(r"\bPhase [0-9]")
 DECISION_RE = re.compile(r"\[\[D[0-9]{2}\]\]|(?<![0-9A-Za-z_])D[0-9]{2}\b")
 # Capitalised and followed by a number: a private plan or decision label. Short
 # fix codes are not matched, since they read the same as register names.
-PLAN_LABEL_RE = re.compile(r"\b(?:Plan|Decision) [0-9]+\b|\bDesign Q[0-9]+\b|\b[Pp]arent plan\b|\b[Ss]ub-plan\b")
+# "Design Q<n>" quoted as a form, or followed by the ellipsis of a template, cites nothing; nor does "parent plan"
+# or "sub-plan" as the words of a planning tool ("a sub-plan", "its parent plan"), only one pointed at.
+PLAN_LABEL_RE = re.compile(r"\b(?:Plan|Decision) [0-9]+\b|(?<!`)\bDesign Q[0-9]+\b(?! \u2026)"
+                           r"|(?:\b(?:[Tt]he|[Tt]his|[Ss]ee|[Pp]er) |\()(?:parent plan|sub-plan)\b")
 
 # Packaging manifests whose exclusion lists name `.agents` to keep it out.
 MANIFEST_NAMES = {"pyproject.toml", "Cargo.toml", "package.json"}
@@ -453,6 +458,25 @@ def harvest_plan_names(plans_dir: Path) -> tuple[set[str], set[str]]:
         target = distinctive if DISTINCTIVE_RE.search(path.stem) else generic
         target.add(path.stem if "_" in path.stem or "-" in path.stem else path.name)
     return distinctive, generic
+
+
+def own_identifiers(repo: Path, files: list[str], names: set[str]) -> set[str]:
+    """Those of `names` the tree itself uses, as a file or directory name or a definition in code: citing
+    one bare is naming that thing, not the plan."""
+    bare = {n for n in names if not n.endswith(".md")}
+    if not bare:
+        return set()
+    found = {part.split(".")[0] for rel in files for part in rel.split("/")} & bare
+    defines = re.compile(r"\b(?:def|fn|class|struct|enum|trait|mod|function|const|static|let|var|type)\s+(%s)\b"
+                         % "|".join(map(re.escape, sorted(bare))))
+    for rel in files:
+        if rel.endswith((".md", ".txt", ".rst")):
+            continue
+        try:
+            found.update(defines.findall((repo / rel).read_text(encoding="utf-8")))
+        except (UnicodeDecodeError, OSError):
+            continue
+    return found
 
 
 def alternation(names: set[str]) -> re.Pattern | None:
@@ -1232,6 +1256,11 @@ class LeakCheck(LoggingArgs, Cmd):
         if plans_dir:
             distinctive, generic = harvest_plan_names(plans_dir)
         print("plans:    %s" % (plans_dir if plans_dir else "NONE FOUND"))
+        try:
+            used = own_identifiers(repo, enumerate_files(repo)[0], distinctive) if distinctive else set()
+        except CannotCheck:
+            used = set()  # reported by the tree scan
+        distinctive = (distinctive - used) | {name + ".md" for name in used}
 
         if self.commits_only:
             return self._commit_messages(repo, alternation(distinctive))

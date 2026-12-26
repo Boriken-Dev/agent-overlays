@@ -9,7 +9,8 @@ something they cannot open or that identifies what is private:
 
 - a path into the private notes directory;
 - a plan, by name (with or without `.md`), by phase or by label (`Plan <n>`,
-  `Decision <n>`, `Design Q<n>`, "parent plan", "sub-plan"); a finding; a decision, by id;
+  `Decision <n>`, `Design Q<n>`, a "parent plan" or "sub-plan" pointed at); a finding; a decision, by id. A plan name
+  the repository itself uses (a file, directory or definition) counts only with `.md`;
 - a user name, a home-directory path, a private repository's name;
 - internal infrastructure: host names, private address ranges, test accounts,
   credentials, management endpoints;

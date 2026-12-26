@@ -1061,7 +1061,7 @@ class BarePlanNames(Base):
 
     def test_private_process_phrases_are_hits(self) -> None:
         crate = self.repo(("a.py", "# %s Q4\n" % "Design"), ("b.py", "# as the %s plan says\n" % "parent"),
-                          ("c.py", "# left to a %s\n" % ("sub-" + "plan")))
+                          ("c.py", "# left to the %s\n" % ("sub-" + "plan")))
         code, out = self.scan(crate)
         self.assertEqual(code, leak_check.EXIT_HITS, out)
         for name in ("a.py", "b.py", "c.py"):
@@ -1107,6 +1107,26 @@ class UnpushedHistory(Base):
             code, out = self.scan(crate, "--pushed")
         self.assertEqual(code, leak_check.EXIT_HITS, out)
         self.assertIn(INFRA_ID, out)
+
+
+class PlanNamesThatAreNotCitations(Base):
+    def test_a_name_the_repository_defines_counts_only_with_md(self) -> None:
+        write(self.root / NOTES / "plans/completed/local_additions.md", "x\n")
+        write(self.root / NOTES / "plans/completed/merge_gate.md", "x\n")
+        crate = self.repo(("src/a.py", "def local_additions(scope):\n    return local_additions\n"),
+                          ("src/merge_gate.py", "x = 1\n"), ("docs.md", "`local_additions` and merge_gate\n"))
+        code, out = run(str(crate))
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        write(crate / "docs.md", "as local_additions.md says\n")
+        code, out = run(str(crate))
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+
+    def test_a_planning_tools_own_words_are_not_hits(self) -> None:
+        sub_plan = "sub-" + "plan"
+        crate = self.repo(("a.md", "For a %s, its %s plan comes first. Write `%s Q1`, or %s Q1 \u2026\n"
+                           % (sub_plan, "parent", "Design", "Design")))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_OK, out)
 
 
 class Gate(Base):
