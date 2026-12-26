@@ -347,6 +347,11 @@ the rule.
 - **Stale build artefacts bite after a rename.** A renamed plugin leaves its old `.dll`
   behind and a loader will happily load both, producing a duplicate-registration failure
   that reads like a code bug. Clean the target directory as part of any rename.
+- **Unpacked copies of one workspace never share a target directory** (`git archive`
+  of older revisions, worktrees). Cargo names workspace members by their path inside
+  the workspace, and an archive's files carry the commit's old dates, so a crate built
+  from a newer revision counts as fresh. Give each copy its own, and check that a
+  binary is the revision it is named after.
 
 ## `cargo clippy --fix` is not a safe unattended edit
 
