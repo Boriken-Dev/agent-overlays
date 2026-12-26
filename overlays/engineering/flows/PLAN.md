@@ -40,8 +40,9 @@ Executor kickoff, given with the plan:
 ## Status
 
 Statuses: `draft`, `ready`, `review`, `executing`, `on-hold`, `done`.
-`plans status <name> <status>` changes it (`done` requires every phase checked and
-`-m` evidence; `on-hold` requires `-m` reason). `plans providers` lists the other
+`plans status <name> <status>` changes it (`done` requires every phase checked, `-m`
+evidence and `--commit`, `--owner`+`--date` or `--moved-to`; `review` is waiting on the
+owner; `on-hold` requires `-m` reason). `plans providers` lists the other
 storage backends (`github`, `gitlab`, `jira`, `ai6`).
 
 ## Query, edit and remove

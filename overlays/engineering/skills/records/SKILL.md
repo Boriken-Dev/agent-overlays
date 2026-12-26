@@ -15,6 +15,30 @@ $AGENTS_PYTHON -I $ENGINEERING_OVERLAY_ROOT/skills/records/records.py --help
 
 When the overlay's `[scripts]` launcher is on `PATH`, invoke `records` directly.
 
+## Closing with `mv`
+
+`records mv FOLDER NAME processed|done|...` takes the same `--commit`, `--owner`/`--date`, `--moved-to`, `--verified`,
+`--offline`, `--repo` and `--force` as `plans status ... done` (the plans skill, "Closing"), plus `-m`. `add` and `set`
+refuse a closing status (done, completed, processed, closed, resolved, superseded, declined, wontfix, duplicate,
+rejected, withdrawn, archived). The `decisions/` folder has its own lifecycle and is left alone.
+
+## Audit
+
+```bash
+records audit --since YYYY-MM-DD REPO... [--store REPO=DIR] [--strict] [--fetch]
+```
+
+Read-only. For records closed since the day it reports: a named commit that is not on origin's default branch (a rebase
+under the same subject counts), a close with no commit, owner quote or moved-to, a moved-to whose target is missing, a
+done plan with open boxes; for each repository, no remote and uncommitted files over 24 hours old; and, as a `warning`,
+a `decisions.md` section or decided record marked adopted or decided that never mentions the owner (a heuristic).
+Exit 1 when anything is found.
+
+A path with no `findings/` or `plans/` folder prints `NO RECORDS at <path>: nothing was checked`; `--strict` makes that
+exit 1 too. A family that keeps its records in one repository names it with `--store REPO=DIR` or, in each member's
+`.agents/records.toml`, `[audit] store = "../owner-repo"`; audit the members together, since a commit counts when any of
+them, or the holder, has it.
+
 ## Records in a tracker
 
 By default a record is a Markdown file. `<project>/.agents/records.toml` can name another home for a folder, keyed by the

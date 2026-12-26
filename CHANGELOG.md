@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- engineering: **Breaking:** closing a plan (`plans status NAME done`) or a record (`records mv` to done, processed and the like) needs evidence: `--commit SHA` on origin's default branch, `--owner "<quote>" --date`, or `--moved-to`. Open progress boxes and `--force` need `--owner`; a record that names a platform, device, live service or CI needs `--verified`; `records add` and `set` no longer set a closing status.
+
 ### Added
 
+- engineering: `records audit`, a read-only report of closed records without real evidence, uncommitted work and decisions without the owner's word; `gate run` ends with it as a warning.
+- engineering: the rules "Doing what was asked" and "Closing records", with a pointer in the always-on rules; the always-on rules also name `encoding="utf-8"` for scripts that write files, what a script may delete, and the exact ignore names in place of `CLAUDE*`.
 - engineering: a `pre-tool` hook (`hooks/guard.py`) refuses, naming the safe form: Python reading its script from standard input, kills by process name or pid file, stopping or compacting WSL, pattern deletes at the top of a shared scratch folder, a `cd` inside a compound command, `rm` on a path built from a variable, `-c` code in double quotes holding a backtick or `$(`, a `Start-Process` that leaves a console window, shell wait loops, `ssh` without `BatchMode=yes`, and an `Agent` call with no `model`.
 - engineering: `lib/python/sitecustomize.py` makes the Python of the shared agents venv refuse `python -`, under `-I` too.
 - rust: an address in text (a connection string, a file's or folder's URI) is read by `guamo`, in the dependency standard.

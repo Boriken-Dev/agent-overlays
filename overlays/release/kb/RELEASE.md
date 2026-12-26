@@ -32,6 +32,9 @@ The script never invents commits. You (the agent) decide commit boundaries:
 
 ## Tag + push (v* consent hard-stop)
 
+Before tagging, run `records audit --since <the last release's date> .` (the engineering overlay's `records` skill) and
+settle what it reports.
+
 `release.py <major|minor|patch|x.y.z>` bumps from the latest `v*` tag, runs
 `validate_repository` (README/CHANGELOG/kb checks; `--force` overrides), and
 creates an annotated `v<version>` tag.

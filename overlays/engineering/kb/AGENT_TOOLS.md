@@ -115,6 +115,9 @@ gate lock (`[gate] lock`, a `mkdir` lock with a `holder` file inside; it waits, 
 matches one of its globs (every step runs when that ref does not exist). Each step's log and verdict are in `--out`
 (default `gate_NAME` under the temporary directory). Exit 1 when a step failed.
 
+After the steps (not with `--step` or `--plan`) `gate run` runs `records audit` over the project for the last 7 days and
+says `WARN audit: ...`, with the list in `OUT/audit.verdict`, when it finds something. It never fails the gate.
+
 ### `gate wsl WORKTREE [--out DIR] [--full] [--base REF] [--plan]`
 
 Runs `[gate] wsl_steps` in a Linux distribution on a `git archive` of HEAD, under the same lock: the archive is unpacked

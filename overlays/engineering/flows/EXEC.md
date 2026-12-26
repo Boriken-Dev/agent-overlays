@@ -18,7 +18,7 @@ Do not re-plan, second-guess recorded decisions, or silently downgrade required 
    read its parent first and the assigned sub-plan only; update both when a phase
    changes. **Reconcile before continuing**: fix Progress that disagrees with the
    working tree or git history, and close any finished plan still open with
-   `plans status <name> done -m "<evidence>"`.
+   `plans status <name> done -m "<evidence>" --commit <sha>`.
 5. **Check for another executor in this tree** before editing, and check your base
    if you are in a worktree: `$ENGINEERING_OVERLAY_ROOT/flows/PARALLEL.md`, which
    also covers fanning out, integrating and removing worktrees.
@@ -80,7 +80,10 @@ public-facing text runs `leak-check <repo>`
 
 ## Handoff
 
-Reconcile Progress with the working tree: existing code cannot remain `[ ]`; mark it
+Run `records audit --since <the day the work began> <repo>` and settle what it reports
+(`rules/ENGINEERING.md`, "Closing records"). Reconcile Progress with the working tree: existing code cannot remain `[ ]`; mark it
 done, active with `uncommitted: <files>`, or blocked. Report changed files,
 evidence, unverified items, dirty state and the resolved provider/model/settings.
-Only when no blocker remains: `plans status <name> done -m "<evidence>"`.
+Only when no blocker remains: `plans status <name> done -m "<evidence>" --commit <sha>`
+(the commit pushed to the default branch; or `--owner`/`--moved-to`); work that waits on
+the owner is `plans status <name> review`.
