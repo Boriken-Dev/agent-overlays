@@ -43,6 +43,8 @@ plans list                                        # open and done, with progress
 plans query --select name,status,title,description --where "status='executing'"
 ```
 
+- A file at the plans root (the old flat layout) is a plan only when it says so: a `status` or `executor`, or a
+  `## Progress` section. Anything else there (a queue, notes) is left alone; `migrate` lists it under `ignored`.
 - A complex plan is a folder: `README.md`, and each other `.md` in it is a sub-plan. Name an extra that is not one (a design note) with a leading `_` (`_design.md`), or `validate` fails it as a broken plan.
 - `-p` takes one phase and repeats; several phases in one `-p` become a single checkbox.
 - `--body` / `--body-file` replace the whole body (only with `--whole`, never with `--section`). Change a part with `--section S --set`, `--append` or `--replace`; an unknown section is an error that lists the plan's sections.

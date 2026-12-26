@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- engineering: `plans` no longer takes a queue or a note at the plans root for a plan; `plans migrate` leaves it where it is and lists it.
 - engineering: `build-slot` (and a gate step with `slot = true`) admits a heavy build by what the machine has, not by a count alone: memory for the build above a floor, CPU load below the core count and free disk where it writes, each settable by a variable or a file beside the limit file; the limit is now only a ceiling.
 - engineering: the gate lock of a process that is no longer running (a killed `gate`) is taken over, saying so, instead of being waited on forever; a process that may not be opened counts as running.
 - engineering: `gate wsl` no longer runs `fstrim` as root in the distribution after clearing a target.

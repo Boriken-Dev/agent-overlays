@@ -123,6 +123,26 @@ def slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
 
+def _is_plan_file(path: Path) -> bool:
+    """Whether a file says it is a plan: a status or executor, in the frontmatter or above the sections, or a
+    Progress section. Asked only at the plans root, where queues and notes also live."""
+    try:
+        meta, body, _ = parse_frontmatter(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError):
+        return False
+    if "status" in meta or "executor" in meta:
+        return True
+    head = True
+    for line in body.splitlines():
+        if line.startswith("## "):
+            head = False
+            if line[3:].strip() == SECTIONS["progress"]:
+                return True
+        elif head and line.startswith(("Status:", "Executor:")):
+            return True
+    return False
+
+
 class Item:
     """One line of a plan's Progress list."""
 
@@ -698,12 +718,15 @@ class PlansStore:
     def _scan_base(self, base: Path, *, default_status: str = "", folder_status: str = "") -> "list[Plan]":
         if not base.is_dir():
             return []
+        at_root = base == self.root
         found: "list[Plan]" = []
         for entry in sorted(base.iterdir(), key=lambda p: p.name.lower()):
             if entry.name.startswith(".") or entry.name.startswith("_"):
                 continue
             if entry.is_file():
                 if entry.suffix.lower() != ".md" or entry.name.lower() in _NOT_PLANS:
+                    continue
+                if at_root and not _is_plan_file(entry):
                     continue
                 try:
                     plan = Plan.load(entry, entry.stem, default_status=default_status, folder_status=folder_status)
@@ -722,7 +745,7 @@ class PlansStore:
                 if entry.name in tuple(STATUS_DIRS.values()) or entry.name in ("reviews", "archive"):
                     continue
                 readme = entry / "README.md"
-                if readme.is_file():
+                if readme.is_file() and (not at_root or _is_plan_file(readme)):
                     pname = entry.name[:-3] if entry.name.endswith(".md") else entry.name
                     try:
                         plan = Plan.load(readme, pname, default_status=default_status, folder_status=folder_status)
@@ -1108,7 +1131,22 @@ class PlansStore:
             if not dry_run:
                 idx.unlink()
             removed_index = True
-        return {"moved": moved, "updated": updated, "removed_index": removed_index}
+        return {"moved": moved, "updated": updated, "removed_index": removed_index, "ignored": self._not_plans()}
+
+    def _not_plans(self) -> "list[str]":
+        """The files at the plans root that are not plans, for `migrate` to name."""
+        if not self.root.is_dir():
+            return []
+        found: "list[str]" = []
+        for entry in sorted(self.root.iterdir(), key=lambda p: p.name.lower()):
+            if entry.name.startswith((".", "_")) or entry.name in tuple(STATUS_DIRS.values()) + ("reviews", "archive"):
+                continue
+            path = entry / "README.md" if entry.is_dir() else entry
+            if path.suffix.lower() != ".md" or entry.name.lower() in _NOT_PLANS or not path.is_file():
+                continue
+            if not _is_plan_file(path):
+                found.append(path.relative_to(self.root).as_posix())
+        return found
 
     def provider_info(self, agents_root: Optional[Path] = None) -> "dict[str, Any]":
         fs = FolderStore(

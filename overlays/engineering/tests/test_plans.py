@@ -536,3 +536,17 @@ def test_next_does_not_call_a_blocked_plan_finished(tmp_path):
     only = run_cli(tmp_path, "next", "relay_support", "--dir", d, "--block")
     assert only.returncode != 0
     assert "every phase is checked" not in only.stderr and "blocked" in only.stderr
+
+
+def test_a_file_at_the_plans_root_that_is_not_a_plan_is_not_listed(store):
+    store.root.mkdir(parents=True)
+    queue = store.root / "QUEUE.md"
+    queue.write_bytes(b"# Execution queue\n\n1. relay_support\n2. header parsing\n")
+    (store.root / "references").mkdir()
+    (store.root / "references" / "README.md").write_bytes(b"# Notes the plans cite\n")
+    (store.root / "old.md").write_bytes(b"# Old\n\nStatus: ready\n")
+    (store.root / "bare.md").write_bytes(b"# Bare\n\n## Progress\n\n- [ ] Phase 1: a\n")
+    assert [p.name for p in store.all()] == ["bare", "old"]
+    res = store.migrate()
+    assert queue.read_bytes().startswith(b"# Execution queue")
+    assert res["ignored"] == ["QUEUE.md", "references/README.md"]
