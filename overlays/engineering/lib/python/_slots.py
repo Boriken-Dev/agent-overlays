@@ -11,6 +11,9 @@ State on disk, written the same way by every version of this tool, so old and ne
     <dir>/limit      one integer, read on every check (<dir> is $LOCALAPPDATA/build_slot, else ~/build_slot)
     <dir>/<setting>  one number, optional, read on every check: see `SETTINGS`
     <dir>/gate/pid   the gate directory and the pid of the caller that holds it
+    <dir>/queue/<arrival ns>-<pid>
+                     one per waiting caller, holding "<pid> <process start time, or ?>"; a caller of an earlier
+                     version writes none and is not held back
     <lock>/holder    "<label> pid <pid> <UTC time>", removed before the lock directory; this tool adds a second
                      line, "native=<os.name> start=<process start time>", saying the pid is one of this system's
 
@@ -44,6 +47,9 @@ DEFAULT_LOCK_EVERY = 20
 #: A gate directory without a readable pid file is taken over after this many seconds.
 GATE_STALE_SECONDS = 30
 EXIT_NOT_STARTED = 127
+TICKET = re.compile(r"\d{20}-(\d+)")
+#: How long removing a ticket is retried: Windows refuses while another caller is reading it.
+TICKET_REMOVE_SECONDS = 2.0
 #: What a heavy build needs before it may start: {name of the file in <dir>: (environment variable, default)}.
 #: The variable wins over the file. `max_load` is in load units, one per busy core; its default is the core count,
 #: and 9 tenths of it on Windows, where the measure is a short sample that cannot exceed the count.
@@ -166,6 +172,10 @@ class SlotConfig:
     @property
     def gate(self) -> Path:
         return self.dir / "gate"
+
+    @property
+    def queue(self) -> Path:
+        return self.dir / "queue"
 
     @property
     def limit_file(self) -> Path:
@@ -304,6 +314,34 @@ def process_start(pid: int) -> str | None:
     return str(times[0].value) if ok else None
 
 
+def _ticket_dead(ticket: Path, pid: int) -> bool:
+    """Whether the caller that wrote the ticket is gone, or the ticket itself is."""
+    try:
+        words = ticket.read_text(encoding="utf-8").split()
+    except FileNotFoundError:
+        return True
+    except (OSError, UnicodeDecodeError):
+        words = []
+    if not alive(pid):
+        return True
+    if len(words) < 2 or words[1] == "?":  # not yet written, or no start time here: the pid alone says
+        return False
+    started = process_start(pid)
+    return started is not None and started != words[1]
+
+
+def _remove_ticket(ticket: Path) -> None:
+    deadline = time.monotonic() + TICKET_REMOVE_SECONDS
+    while True:
+        try:
+            ticket.unlink(missing_ok=True)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.01)
+
+
 def _say(text: str) -> None:
     print(text, file=sys.stderr, flush=True)
 
@@ -366,6 +404,41 @@ class Slot:
                           % (disk, now.disk_free_gb, least - now.disk_free_gb, least)))
         return short
 
+    # -- the queue --------------------------------------------------------------------------------------------
+
+    def take_ticket(self) -> Path:
+        """This caller's place in line: a file whose name sorts by arrival."""
+        queue = self.config.queue
+        queue.mkdir(parents=True, exist_ok=True)
+        pid, arrived = os.getpid(), time.time_ns()
+        line = f"{pid} {process_start(pid) or '?'}\n"
+        while True:
+            ticket = queue / f"{arrived:020d}-{pid}"
+            try:
+                with open(ticket, "x", encoding="utf-8", newline="") as file:
+                    file.write(line)
+                return ticket
+            except FileExistsError:  # another thread of this process, in the same clock tick
+                arrived += 1
+
+    def ahead_of(self, ticket: Path) -> int:
+        """How many live callers came before `ticket`'s; every dead caller's ticket seen is removed."""
+        try:
+            names = os.listdir(ticket.parent)
+        except FileNotFoundError:
+            return 0
+        ahead = 0
+        for name in names:
+            found = TICKET.fullmatch(name)
+            if not found or name == ticket.name:
+                continue
+            other = ticket.parent / name
+            if _ticket_dead(other, int(found[1])):
+                _remove_ticket(other)
+            elif name < ticket.name:
+                ahead += 1
+        return ahead
+
     # -- the gate ---------------------------------------------------------------------------------------------
 
     def take_gate(self) -> bool:
@@ -405,18 +478,25 @@ class Slot:
                 every: float = DEFAULT_EVERY, disk: Path | None = None) -> list[str]:
         """Wait for room for a build and, when a command will follow, take the gate; the running builds seen last.
         `disk` is a folder on the disk the build writes to (default: $CARGO_TARGET_DIR, else the current one).
-        The gate is held only while there is room: a caller waiting on its own lower limit must not keep everyone
-        else from starting. Says why it waits once, and again when another measure is the short one. Raises
-        `SlotTimeout`."""
+        Callers are admitted in the order they came: only the oldest one waiting is measured, so its lower limit or
+        fuller disk holds back those behind it too. The gate is held only while there is room. Says why it waits
+        once, and again when another measure is the short one or the number ahead changes. Raises `SlotTimeout`."""
         disk = Path(disk or os.environ.get("CARGO_TARGET_DIR") or Path.cwd())
         started = time.monotonic()
         deadline = started + max_wait
         gated = False
         said: list[str] = []
+        ticket: Path | None = None
         try:
+            ticket = self.take_ticket()
             while True:
-                builds = self.lister()
-                short = self.shortages(builds, limit, disk, time.monotonic() - started)
+                ahead = self.ahead_of(ticket)
+                builds: list[str] = []
+                if ahead:
+                    short = [("queue", "%d caller%s ahead in the queue" % (ahead, "" if ahead == 1 else "s"))]
+                else:
+                    builds = self.lister()
+                    short = self.shortages(builds, limit, disk, time.monotonic() - started)
                 if not short and command:
                     gated = self.take_gate()
                     if gated:
@@ -436,8 +516,8 @@ class Slot:
                     return builds
                 reasons = [text for _, text in short]
                 if time.monotonic() >= deadline:
-                    raise SlotTimeout(max_wait, builds, reasons)
-                kinds = [kind for kind, _ in short]
+                    raise SlotTimeout(max_wait, self.lister() if ahead else builds, reasons)
+                kinds = [text if kind == "queue" else kind for kind, text in short]
                 if kinds != said:
                     said = kinds
                     self.say("waiting: " + "; ".join(reasons))
@@ -446,6 +526,9 @@ class Slot:
             if gated:
                 self.release_gate()
             raise
+        finally:
+            if ticket is not None:
+                _remove_ticket(ticket)
 
     _held = False
 

@@ -571,3 +571,154 @@ def test_memory_still_holds_after_the_cpu_patience_runs_out(slot_dir, real_floor
     with pytest.raises(_slots.SlotTimeout) as caught:
         slot.acquire(max_wait=0, command=False)
     assert [r for r in caught.value.reasons if "memory" in r] and not [r for r in caught.value.reasons if "CPU" in r]
+
+
+# --- first come, first served -----------------------------------------------------------------------------------
+
+
+def tickets(slot_dir):
+    return sorted(path.name for path in (slot_dir / "queue").glob("*"))
+
+
+def leave_ticket(slot_dir, arrived, pid, start=None):
+    """The ticket of a caller that came before any of this test's."""
+    queue = slot_dir / "queue"
+    queue.mkdir(parents=True, exist_ok=True)
+    path = queue / f"{arrived:020d}-{pid}"
+    path.write_text(f"{pid} {start or _slots.process_start(pid) or '?'}\n", encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def waiting_process():
+    """A live process to own another caller's ticket."""
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    yield process
+    process.kill()
+    process.wait()
+
+
+def test_waiters_are_admitted_in_the_order_they_came(slot_dir):
+    room = threading.Event()
+    admitted = []
+    waiting = {"first": threading.Event(), "second": threading.Event()}
+
+    def wait_for_room(name, every):
+        def say(message):
+            if message.startswith("slot free"):
+                admitted.append(name)
+            else:
+                waiting[name].set()
+
+        slot = _slots.Slot(_slots.SlotConfig(dir=slot_dir), say=say, measure=lambda disk: resources(),
+                           lister=lambda: [] if room.is_set() else ["cargo"])
+        slot.acquire(limit=1, command=False, max_wait=30, every=every)
+
+    # The second looks far more often, so it would get in first if arrival did not count.
+    threads = [threading.Thread(target=wait_for_room, args=args, daemon=True)
+               for args in (("first", 0.5), ("second", 0.01))]
+    for thread, name in zip(threads, waiting):
+        thread.start()
+        assert waiting[name].wait(10)
+    room.set()
+    for thread in threads:
+        thread.join(30)
+    assert admitted == ["first", "second"]
+    assert tickets(slot_dir) == []
+
+
+def test_the_number_ahead_is_said_once_and_again_when_it_changes(slot_dir, waiting_process):
+    ahead = [leave_ticket(slot_dir, arrived, waiting_process.pid) for arrived in (1, 2)]
+    messages, looks = [], []
+
+    def lister():
+        looks.append(len(messages))
+        return []
+
+    def say(message):
+        messages.append(message)
+
+    slot = _slots.Slot(_slots.SlotConfig(dir=slot_dir), lister=lister, say=say, measure=lambda disk: resources())
+    for delay, path in zip((0.3, 0.6), ahead):
+        threading.Timer(delay, path.unlink).start()
+    slot.acquire(max_wait=30, every=0.01, command=False)
+    assert messages == ["waiting: 2 callers ahead in the queue", "waiting: 1 caller ahead in the queue",
+                        "slot free: 0 heavy build(s) running"]
+    assert looks == [2]  # nothing is measured until the caller is first
+
+
+def test_a_caller_behind_a_live_one_times_out_and_leaves_no_ticket(slot_dir, waiting_process):
+    other = leave_ticket(slot_dir, 1, waiting_process.pid)
+    slot, _ = make_slot(["cargo test"], dir=slot_dir)
+    with pytest.raises(_slots.SlotTimeout) as caught:
+        slot.acquire(max_wait=0)
+    assert caught.value.reasons == ["1 caller ahead in the queue"]
+    assert caught.value.builds == ["cargo test"]
+    assert tickets(slot_dir) == [other.name]
+    assert not (slot_dir / "gate").exists()
+
+
+def test_a_dead_callers_ticket_is_skipped_and_removed(slot_dir):
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    leave_ticket(slot_dir, 1, gone.pid, start="1")
+    slot, _ = make_slot(dir=slot_dir)
+    slot.acquire(max_wait=0, command=False)
+    assert tickets(slot_dir) == []
+
+
+def test_a_ticket_whose_pid_was_reused_is_dead(slot_dir, waiting_process):
+    if _slots.process_start(waiting_process.pid) is None:
+        pytest.skip("this platform does not give a process's start time")
+    leave_ticket(slot_dir, 1, waiting_process.pid, start="1")
+    slot, _ = make_slot(dir=slot_dir)
+    slot.acquire(max_wait=0, command=False)
+    assert tickets(slot_dir) == []
+
+
+def test_the_ticket_names_the_caller_and_is_removed_on_timeout(slot_dir, real_floors):
+    seen = []
+
+    def measure(disk):
+        seen.extend((path.name, path.read_text(encoding="utf-8")) for path in (slot_dir / "queue").glob("*"))
+        return resources(disk=5.0)
+
+    slot = _slots.Slot(_slots.SlotConfig(dir=slot_dir), lister=lambda: [], say=lambda m: None, measure=measure)
+    with pytest.raises(_slots.SlotTimeout):
+        slot.acquire(max_wait=0, command=False)
+    [(name, text)] = seen
+    assert name.endswith(f"-{os.getpid()}")
+    assert text.split() == [str(os.getpid()), _slots.process_start(os.getpid()) or "?"]
+    assert tickets(slot_dir) == []
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_the_ticket_is_removed_on_an_exception(slot_dir, error):
+    seen = []
+
+    def lister():
+        seen.extend(tickets(slot_dir))
+        raise error("stop")
+
+    slot = _slots.Slot(_slots.SlotConfig(dir=slot_dir), lister=lister, say=lambda m: None)
+    with pytest.raises(error):
+        slot.acquire()
+    assert len(seen) == 1
+    assert tickets(slot_dir) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows refuses to delete an open file")
+def test_a_ticket_being_read_is_still_removed(slot_dir):
+    closed = []
+
+    def lister():
+        [path] = (slot_dir / "queue").glob("*")
+        reader = path.open(encoding="utf-8")
+        threading.Timer(0.3, lambda: (reader.close(), closed.append(True))).start()
+        return []
+
+    slot = _slots.Slot(_slots.SlotConfig(dir=slot_dir), lister=lister, say=lambda m: None,
+                       measure=lambda disk: resources())
+    slot.acquire(command=False)
+    assert closed == [True]
+    assert tickets(slot_dir) == []
