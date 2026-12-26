@@ -65,6 +65,11 @@ public-facing text runs `leak-check <repo>`
 - Every image to be published is looked at, not sampled.
 - A check that reports PASS is trusted only after it has been seen to FAIL on a
   planted bad case (a positive control).
+- A test listens on `127.0.0.1` or `[::1]`, never on `0.0.0.0`, `[::]` or the machine's
+  own address: on Windows each new build of a program that listens beyond loopback
+  makes the firewall ask the person at the screen. A test that must listen wider is
+  skipped on Windows, with that reason, and runs on Linux; never add a firewall rule
+  or turn the prompt off.
 - A headless browser plays sound through the real speakers. Launch Chromium-based
   browsers with `--mute-audio` and set Firefox's `media.volume_scale` preference to
   `0.0`, and say so in every executor brief that plays media.
