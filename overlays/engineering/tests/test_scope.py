@@ -27,6 +27,10 @@ def projects(tmp_path, monkeypatch):
         (p / ".agents").mkdir(parents=True)
         (p / "src").mkdir()
     (home / "loose").mkdir()
+    # Whatever `.agents` folders the machine has above the temporary directory are not projects of this test.
+    real = _scope._global_agents
+    above = {(parent / ".agents").resolve() for parent in tmp_path.resolve().parents}
+    monkeypatch.setattr(_scope, "_global_agents", lambda: real() | above)
     monkeypatch.setenv("AGENTS_PROJECT_ROOT", str(a))
     return a, b, home
 

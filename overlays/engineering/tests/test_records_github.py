@@ -147,6 +147,8 @@ def test_commands_use_the_tracker_the_configuration_names(gh, tmp_path, monkeypa
     spec.loader.exec_module(mod)
     Records = mod.Records
     monkeypatch.setenv("AGENTS_PROJECT_ROOT", str(tmp_path))
+    # The directory the tests run in may be a project of its own, which would win over the pinned root.
+    monkeypatch.chdir(tmp_path)
     folder = tmp_path / ".agents" / "plans"
 
     assert Records.Add(folder=folder, name="First", attr=["severity=low"], body="## Notes\n\nhi\n")() == 0
