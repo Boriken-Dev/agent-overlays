@@ -69,7 +69,10 @@ public-facing text runs `leak-check <repo>`
   own address: on Windows each new build of a program that listens beyond loopback
   makes the firewall ask the person at the screen. A test that must listen wider is
   skipped on Windows, with that reason, and runs on Linux; never add a firewall rule
-  or turn the prompt off.
+  or turn the prompt off. A browser test that needs a page the browser does not
+  trust as local serves it on loopback under a made-up name only that browser maps
+  (Chromium `--host-resolver-rules="MAP name.test 127.0.0.1"`, Firefox
+  `network.dns.localDomains`).
 - A headless browser plays sound through the real speakers. Launch Chromium-based
   browsers with `--mute-audio` and set Firefox's `media.volume_scale` preference to
   `0.0`, and say so in every executor brief that plays media.
