@@ -52,6 +52,7 @@ SETTINGS: dict[str, tuple[str, float | None]] = {
     "floor_gb": ("BUILD_SLOT_FLOOR_GB", 8.0),
     "disk_floor_gb": ("BUILD_SLOT_DISK_FLOOR_GB", 20.0),
     "max_load": ("BUILD_SLOT_MAX_LOAD", None),
+    "max_load_wait_s": ("BUILD_SLOT_MAX_LOAD_WAIT_S", 300.0),
 }
 GIB = 1024 ** 3
 
@@ -338,8 +339,10 @@ class Slot:
                 pass
         return default
 
-    def shortages(self, builds: list[str], limit: int | None, disk: Path) -> list[tuple[str, str]]:
-        """Why a new heavy build may not start now, [(measure, what is short and by how much)]; [] when it may."""
+    def shortages(self, builds: list[str], limit: int | None, disk: Path, waited: float = 0.0) -> list[tuple[str, str]]:
+        """Why a new heavy build may not start now, [(measure, what is short and by how much)]; [] when it may.
+        A busy CPU only slows builds down, so it delays a start by `max_load_wait_s` at most (`waited` is how long
+        this caller has waited); memory, disk and the ceiling hold for as long as they are short."""
         ceiling = self.limit(limit)
         if len(builds) >= ceiling:
             return [("count", "%d heavy builds running, ceiling %d" % (len(builds), ceiling))]
@@ -354,7 +357,8 @@ class Slot:
         most = self.setting("max_load")
         if most is None:
             most = now.cores * (0.9 if os.name == "nt" else 1.0)
-        if not alone and now.load is not None and now.load >= most:
+        patience = self.setting("max_load_wait_s")
+        if not alone and now.load is not None and now.load >= most and (patience is None or waited < patience):
             short.append(("load", "CPU load %.1f is not below %.1f (%d cores)" % (now.load, most, now.cores)))
         least = self.setting("disk_floor_gb")
         if now.disk_free_gb is not None and now.disk_free_gb < least:
@@ -405,18 +409,19 @@ class Slot:
         else from starting. Says why it waits once, and again when another measure is the short one. Raises
         `SlotTimeout`."""
         disk = Path(disk or os.environ.get("CARGO_TARGET_DIR") or Path.cwd())
-        deadline = time.monotonic() + max_wait
+        started = time.monotonic()
+        deadline = started + max_wait
         gated = False
         said: list[str] = []
         try:
             while True:
                 builds = self.lister()
-                short = self.shortages(builds, limit, disk)
+                short = self.shortages(builds, limit, disk, time.monotonic() - started)
                 if not short and command:
                     gated = self.take_gate()
                     if gated:
                         builds = self.lister()
-                        short = self.shortages(builds, limit, disk)
+                        short = self.shortages(builds, limit, disk, time.monotonic() - started)
                         if not short:
                             self._held = True
                             gated = False

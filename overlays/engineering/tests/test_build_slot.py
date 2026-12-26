@@ -553,3 +553,21 @@ def test_windows_memory_is_the_smaller_of_physical_and_commit_left(monkeypatch):
         return 1
     monkeypatch.setattr(_slots.ctypes.windll.kernel32, "GlobalMemoryStatusEx", fake)
     assert _slots._memory_gb() == 3.0
+
+
+def test_a_busy_cpu_delays_a_start_only_so_long(slot_dir, real_floors, monkeypatch):
+    busy = resources(load=24.0, cores=12)
+    slot, messages = gated_slot(slot_dir, [busy], builds=["cargo"])
+    with pytest.raises(_slots.SlotTimeout):
+        slot.acquire(max_wait=0, command=False)
+    monkeypatch.setenv("BUILD_SLOT_MAX_LOAD_WAIT_S", "0.05")
+    assert slot.acquire(max_wait=30, every=0.01, command=False) == ["cargo"]
+    assert any("CPU load" in m for m in messages if m.startswith("waiting:"))
+
+
+def test_memory_still_holds_after_the_cpu_patience_runs_out(slot_dir, real_floors, monkeypatch):
+    monkeypatch.setenv("BUILD_SLOT_MAX_LOAD_WAIT_S", "0")
+    slot, _ = gated_slot(slot_dir, [resources(memory=2.0, load=24.0, cores=12)], builds=["cargo"])
+    with pytest.raises(_slots.SlotTimeout) as caught:
+        slot.acquire(max_wait=0, command=False)
+    assert [r for r in caught.value.reasons if "memory" in r] and not [r for r in caught.value.reasons if "CPU" in r]

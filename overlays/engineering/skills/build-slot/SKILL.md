@@ -24,7 +24,7 @@ When the overlay's `[scripts]` launcher is on `PATH`, invoke `build-slot` direct
 | Measure | Needed | Variable, or file in `<dir>` |
 | --- | --- | --- |
 | available memory (Windows: the smaller of free memory and the commit left) | the build's reserve (6 GB) plus the floor left free (8 GB) | `BUILD_SLOT_PER_BUILD_GB` / `per_build_gb`, `BUILD_SLOT_FLOOR_GB` / `floor_gb` |
-| CPU load | below the core count (Windows: 9 tenths of it, over a half-second sample) | `BUILD_SLOT_MAX_LOAD` / `max_load` |
+| CPU load | below the core count (Windows: 9 tenths of it, over a half-second sample), for the first 300 s of a wait only: a busy CPU slows builds, it does not break them | `BUILD_SLOT_MAX_LOAD` / `max_load`, `BUILD_SLOT_MAX_LOAD_WAIT_S` / `max_load_wait_s` |
 | free disk where the build writes | 20 GB | `BUILD_SLOT_DISK_FLOOR_GB` / `disk_floor_gb` |
 | heavy builds running | fewer than the ceiling (8) | `--limit`, `limit` |
 
