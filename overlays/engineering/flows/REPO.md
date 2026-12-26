@@ -101,8 +101,10 @@ release, and the docs site must be redeployable between releases.
   `/.*` + `!/.gitignore` + `!/.gitattributes` (re-include `!/.github/` only when CI
   exists); a category beats a list, as Cargo's `exclude = [".*"]` does. It also
   keeps `.agents` (slashless: a linked `.agents` can be a symlink, which
-  a directory-only `.agents/` won't match), `CLAUDE*` and `.claude` for nested
-  copies the root rule can't reach, plus the language's build output.
+  a directory-only `.agents/` won't match), `/CLAUDE.md`, `CLAUDE.local.md` and
+  `.claude`, plus the language's build output. These are the exact names, never
+  `CLAUDE*`, which hides source files named `claude...` on a case-insensitive
+  checkout.
 - `.gitattributes`: from `references/` (`* text=auto eol=lf`; exceptions and
   `eol` in `$ENGINEERING_OVERLAY_ROOT/kb/EOL.md`), created WITH the repo,
   and added to an existing repo that lacks it before you edit it. Verify git sees

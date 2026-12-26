@@ -37,18 +37,18 @@ Homepage = "https://github.com/<gh_org>/<project_name>/"
 Documentation = "https://<gh_org>.github.io/<project_name>/"
 Issues = "https://github.com/<gh_org>/<project_name>/issues"
 
-# Personal overrides (`*.local.*`) and agent config (`CLAUDE*`) never ship, even
+# Personal overrides (`*.local.*`) and agent config (`CLAUDE.md`) never ship, even
 # from a tree without its .gitignore (a copy, an sdist rebuild). Neither does the
 # repo-root AGENTS.md: it orients a contributor in a checkout. The API header an
 # installed consumer reads is src/<package_name>/AGENTS.md, which does ship.
 [tool.hatch.build.targets.sdist]
-exclude = ["/.*", "/AGENTS.md", "/benchmarks", "*.local.*", "CLAUDE*"]
+exclude = ["/.*", "/AGENTS.md", "/benchmarks", "*.local.*", "CLAUDE.md"]
 
 # Explicit, so it works whether or not the import name matches the
 # distribution name (hatchling only guesses the matching case).
 [tool.hatch.build.targets.wheel]
 packages = ["src/<package_name>"]
-exclude = ["*.local.*", "CLAUDE*"]
+exclude = ["*.local.*", "CLAUDE.md"]
 
 # Formatting is black (kb/PYTHON.md); target the requires-python floor.
 [tool.black]

@@ -14,7 +14,8 @@
 # precedence over its non-local sibling and must never be committed.
 .agents
 *.local.*
-CLAUDE*
+/CLAUDE.md
+CLAUDE.local.md
 .claude
 
 # Build/dist output and generated docs site
