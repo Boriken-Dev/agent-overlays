@@ -90,7 +90,9 @@ def _memory_gb() -> float | None:
             status = Status(length=ctypes.sizeof(Status))
             if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
                 return None
-            return status.available / GIB
+            # The commit left (avail_page) runs out before physical memory does when builds reserve more than
+            # they touch, and a build that cannot commit fails outright.
+            return min(status.available, status.avail_page) / GIB
         if sys.platform == "darwin":
             text = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=30).stdout
             page = int(re.search(r"page size of (\d+) bytes", text).group(1))
@@ -342,14 +344,17 @@ class Slot:
         if len(builds) >= ceiling:
             return [("count", "%d heavy builds running, ceiling %d" % (len(builds), ceiling))]
         now, short = self.measure(disk), []
+        # With no other heavy build running, memory and CPU hold nothing back: waiting would not free them, and a
+        # small machine (a CI runner) would wait forever.
+        alone = not builds
         build, floor = self.setting("per_build_gb"), self.setting("floor_gb")
-        if now.memory_gb is not None and now.memory_gb < build + floor:
+        if not alone and now.memory_gb is not None and now.memory_gb < build + floor:
             short.append(("memory", "memory short by %.1f GB (%.1f GB available, %g GB needed: %g for the build and "
                           "%g left free)" % (build + floor - now.memory_gb, now.memory_gb, build + floor, build, floor)))
         most = self.setting("max_load")
         if most is None:
             most = now.cores * (0.9 if os.name == "nt" else 1.0)
-        if now.load is not None and now.load >= most:
+        if not alone and now.load is not None and now.load >= most:
             short.append(("load", "CPU load %.1f is not below %.1f (%d cores)" % (now.load, most, now.cores)))
         least = self.setting("disk_floor_gb")
         if now.disk_free_gb is not None and now.disk_free_gb < least:

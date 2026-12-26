@@ -469,7 +469,7 @@ def gated_slot(slot_dir, readings, builds=(), **kw):
     ({"disk": 12.0}, "8.0 GB short of the 20 GB floor"),
 ])
 def test_a_short_measure_keeps_a_build_out_and_says_which(slot_dir, real_floors, short, word):
-    slot, messages = gated_slot(slot_dir, [resources(**short)])
+    slot, messages = gated_slot(slot_dir, [resources(**short)], builds=["cargo"])
     with pytest.raises(_slots.SlotTimeout) as caught:
         slot.acquire(max_wait=0)
     assert any(word in line for line in caught.value.reasons), caught.value.reasons
@@ -478,7 +478,7 @@ def test_a_short_measure_keeps_a_build_out_and_says_which(slot_dir, real_floors,
 
 def test_the_wait_is_explained_once_and_ends_when_the_measure_recovers(slot_dir, real_floors):
     slot, messages = gated_slot(slot_dir, [resources(memory=10.0), resources(memory=10.5), resources(memory=13.0),
-                                           resources(memory=14.0)])
+                                           resources(memory=14.0)], builds=["cargo"])
     slot.acquire(max_wait=30, every=0.01)
     waiting = [m for m in messages if m.startswith("waiting:")]
     assert len(waiting) == 1 and "memory short by 4.0 GB" in waiting[0]
@@ -487,14 +487,14 @@ def test_the_wait_is_explained_once_and_ends_when_the_measure_recovers(slot_dir,
 
 
 def test_the_reserve_and_floor_come_from_the_folder_and_the_environment(slot_dir, real_floors, monkeypatch):
-    slot, _ = gated_slot(slot_dir, [resources(memory=10.0)])
+    slot, _ = gated_slot(slot_dir, [resources(memory=10.0)], builds=["cargo"])
     slot_dir.mkdir(parents=True)
     (slot_dir / "per_build_gb").write_text("2\n", encoding="utf-8")
     (slot_dir / "floor_gb").write_text("9\n", encoding="utf-8")
     with pytest.raises(_slots.SlotTimeout):
         slot.acquire(max_wait=0)
     monkeypatch.setenv("BUILD_SLOT_FLOOR_GB", "7")
-    assert slot.acquire(max_wait=0, command=False) == []
+    assert slot.acquire(max_wait=0, command=False) == ["cargo"]
 
 
 def test_the_limit_is_still_a_ceiling_and_an_unknown_measure_does_not_block(slot_dir, real_floors):
@@ -526,3 +526,30 @@ def test_this_machine_can_be_measured(tmp_path):
     assert made.load is None or made.load >= 0
     if os.name == "nt" or sys.platform.startswith("linux"):
         assert made.memory_gb and made.load is not None
+
+
+def test_with_no_other_heavy_build_memory_and_load_hold_nothing_back(slot_dir, real_floors):
+    starved = resources(memory=1.0, load=24.0, cores=12)
+    slot, _ = gated_slot(slot_dir, [starved])
+    assert slot.acquire(max_wait=0, command=False) == []
+    slot, _ = gated_slot(slot_dir, [starved], builds=["cargo"])
+    with pytest.raises(_slots.SlotTimeout) as caught:
+        slot.acquire(max_wait=0, command=False)
+    assert {"memory", "CPU"} <= {word for line in caught.value.reasons for word in ("memory", "CPU") if word in line}
+
+
+def test_the_disk_floor_holds_even_with_no_other_build(slot_dir, real_floors):
+    slot, _ = gated_slot(slot_dir, [resources(disk=5.0)])
+    with pytest.raises(_slots.SlotTimeout) as caught:
+        slot.acquire(max_wait=0, command=False)
+    assert "15.0 GB short of the 20 GB floor" in caught.value.reasons[0]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="GlobalMemoryStatusEx")
+def test_windows_memory_is_the_smaller_of_physical_and_commit_left(monkeypatch):
+    def fake(pointer):
+        status = pointer._obj
+        status.available, status.avail_page = 20 * _slots.GIB, 3 * _slots.GIB
+        return 1
+    monkeypatch.setattr(_slots.ctypes.windll.kernel32, "GlobalMemoryStatusEx", fake)
+    assert _slots._memory_gb() == 3.0

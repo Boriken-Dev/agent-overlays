@@ -23,12 +23,13 @@ When the overlay's `[scripts]` launcher is on `PATH`, invoke `build-slot` direct
 
 | Measure | Needed | Variable, or file in `<dir>` |
 | --- | --- | --- |
-| available memory | the build's reserve (6 GB) plus the floor left free (8 GB) | `BUILD_SLOT_PER_BUILD_GB` / `per_build_gb`, `BUILD_SLOT_FLOOR_GB` / `floor_gb` |
+| available memory (Windows: the smaller of free memory and the commit left) | the build's reserve (6 GB) plus the floor left free (8 GB) | `BUILD_SLOT_PER_BUILD_GB` / `per_build_gb`, `BUILD_SLOT_FLOOR_GB` / `floor_gb` |
 | CPU load | below the core count (Windows: 9 tenths of it, over a half-second sample) | `BUILD_SLOT_MAX_LOAD` / `max_load` |
 | free disk where the build writes | 20 GB | `BUILD_SLOT_DISK_FLOOR_GB` / `disk_floor_gb` |
 | heavy builds running | fewer than the ceiling (8) | `--limit`, `limit` |
 
 `<dir>` is `$LOCALAPPDATA/build_slot` (else `~/build_slot`). A variable wins over its file; files are read on every check,
 so a change reaches callers already waiting. While it waits it prints which measure is short and by how much, once, and
-again when another one is. A measure the system does not give holds nothing back. On a machine too small for the
-defaults (a hosted CI runner), lower the reserve and the floor, or every build waits out `--max-wait` and exits 1.
+again when another one is. A measure the system does not give holds nothing back. With no other heavy build
+running, memory and CPU hold nothing back either (waiting would not free them), so a machine smaller than the
+defaults, a hosted CI runner say, still runs its builds one at a time; the disk floor always holds.
