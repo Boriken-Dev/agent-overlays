@@ -143,6 +143,18 @@ def _is_plan_file(path: Path) -> bool:
     return False
 
 
+def plans_dir(given: Path) -> Path:
+    """The plans folder `--dir` names: that folder itself, or the one of the project or `.agents` folder given."""
+    if (given / ".agents").is_dir():
+        return given / ".agents" / PLANS_DIRNAME
+    if given.resolve().name == ".agents":
+        return given / PLANS_DIRNAME
+    holds_plans = given.resolve().name == PLANS_DIRNAME or any((given / d).is_dir() for d in STATUS_DIRS.values())
+    if not holds_plans and (given / PLANS_DIRNAME).is_dir():
+        return given / PLANS_DIRNAME
+    return given
+
+
 class Item:
     """One line of a plan's Progress list."""
 

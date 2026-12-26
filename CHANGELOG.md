@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- engineering: `plans --dir` finds the plans of a project or `.agents` folder it is given, not only of the plans folder itself.
 - engineering: a sub-plan closed or parked on its own shows as done or on-hold, instead of its parent's status.
 - engineering: `plans` no longer takes a queue or a note at the plans root for a plan; `plans migrate` leaves it where it is and lists it.
 - engineering: `build-slot` (and a gate step with `slot = true`) admits a heavy build by what the machine has, not by a count alone: memory for the build above a floor, CPU load below the core count and free disk where it writes, each settable by a variable or a file beside the limit file; the limit is now only a ceiling.

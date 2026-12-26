@@ -93,18 +93,19 @@ class Plans(LoggingArgs, Cli):
     """Plans for a project: write, query, update, step, move.
 
     Plans live in `<project>/.agents/plans/<status>/<name>.md` (or
-    `<name>/README.md` + `<phase|extra>.md`); `--dir` overrides the location."""
+    `<name>/README.md` + `<phase|extra>.md`); `--dir` names another plans
+    directory, project or `.agents` folder."""
 
     _parsername_ = "plans"
 
     class _Base(_ScopeBase):
         dir: Optional[Path] = None
-        "Plans directory override (default: <project>/.agents/plans)."
+        "The plans directory, or a project or its .agents folder (default: <project>/.agents/plans)."
         ("--dir",)
 
         def store(self) -> PlansStore:
             if self.dir:
-                return PlansStore(Path(self.dir).expanduser())
+                return PlansStore(_plans.plans_dir(Path(self.dir).expanduser()))
             if getattr(self, "global_scope", False):
                 raise _fail("plans belong to a project; there is no user-store plan queue")
             if hasattr(self, "resolve_scope"):

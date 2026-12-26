@@ -15,6 +15,8 @@ $AGENTS_PYTHON -I $ENGINEERING_OVERLAY_ROOT/skills/plans/plans.py --help
 
 When the overlay's `[scripts]` launcher is on `PATH`, invoke `plans` directly.
 
+`--dir` (after the verb) takes a plans folder, a project, or its `.agents` folder.
+
 ## Common forms
 
 ```bash

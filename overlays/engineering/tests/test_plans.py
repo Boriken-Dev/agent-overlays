@@ -570,3 +570,24 @@ def test_a_closed_sub_plan_is_done_and_leaves_the_live_list(store, plan):
     # Reopened, a sub-plan is back with its parent's folder.
     assert store.set_status("relay_support/option_82", "ready").status == "ready"
     assert store.require("relay_support/option_82").status == "ready"
+
+
+@pytest.mark.parametrize("where", ["", ".agents", ".agents/plans"])
+def test_dir_takes_the_project_the_agents_folder_or_the_plans_folder(tmp_path, where):
+    project = tmp_path / "project"
+    (project / ".agents" / "plans").mkdir(parents=True)
+    store = plans.PlansStore(project / ".agents" / "plans")
+    store.add("relay_support", phases=["one"])
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    out = run_cli(elsewhere, "note", "relay_support", "--dir", str(project / where), "-m", "seen")
+    assert out.returncode == 0, out.stderr
+    assert "- seen" in store.require("relay_support").section_text("Known Facts & Context")
+
+
+def test_dir_of_a_project_without_plans_yet_adds_under_its_agents_folder(tmp_path):
+    project = tmp_path / "project"
+    (project / ".agents").mkdir(parents=True)
+    out = run_cli(tmp_path, "add", "first", "--dir", str(project))
+    assert out.returncode == 0, out.stderr
+    assert (project / ".agents" / "plans" / "draft" / "first.md").is_file()
