@@ -35,6 +35,10 @@ names). A pushed message can only be fixed by rewriting history, so `--full`
 (alias `--all`) is the audit that checks every commit. `--commits-only` skips
 the tree, for a repository that tracks text about the private notes on purpose.
 
+The file versions the unpushed commits add or change are scanned like the tree, and a hit names the commit: a leak
+fixed by a later commit is still pushed, so fix it by rewriting that commit. The installed pre-push hook also scans
+what git says it is pushing (`--pushed`), a branch other than the checked-out one included.
+
 **Judge it by its exit code**: 0 pass, 1 hits, 2 usage, 3 it could not check.
 Read the header it prints: it names how files were enumerated and how many
 patterns of each class were loaded. A class that did not run is reported as
@@ -175,8 +179,9 @@ instead (`skills/blob-scan/SKILL.md` says how they differ).
 
 ## What the scan does not cover
 
-- **History.** It reads the working tree and commit messages, not old blobs.
-  A leak removed from the tree is still in every clone.
+- **Pushed history.** It reads the working tree, commit messages and every file
+  version the unpushed commits add, not what is already on a remote. A leak
+  removed from the tree is still in every clone.
 - **Identity.** A commit's author and committer fields are not checked.
   Verify `git config user.name` and `user.email` before the first commit in
   a repository.

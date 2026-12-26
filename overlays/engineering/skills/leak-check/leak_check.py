@@ -26,6 +26,12 @@ What it looks for
   ``*-Session:`` trailer, a "Generated with" footer carrying a link or naming
   an assistant, and a session link.
 
+Unpushed history
+----------------
+Every file version the unpushed commits add or change is scanned with the same patterns as the tree (a hit is
+``commit <id> <path>:<line>: ...``), so a leak fixed by a later commit still counts: the push publishes it. Fix it
+by rewriting those commits.
+
 What is not a hit
 -----------------
 * The bare filename ``AGENTS.md``: a committed, public file that tracked text
@@ -471,11 +477,12 @@ HOOK_MARK = "# leak-check gate (written by `leak-check --install-hook`)"
 HOOK_OFF_ENV = "AGENTS_LEAK_CHECK_GATE"
 
 
-def _hook_command(top: Path) -> str:
+def _hook_command(top: Path, hook: str) -> str:
     quote = lambda text: '"%s"' % text.replace('"', '\\"')
-    return "%s %s --gate %s" % (quote(Path(sys.executable).as_posix()),
-                                quote(Path(__file__).resolve().as_posix()),
-                                quote(top.as_posix()))
+    return "%s %s --gate %s%s" % (quote(Path(sys.executable).as_posix()),
+                                  quote(Path(__file__).resolve().as_posix()),
+                                  "--pushed " if hook == "pre-push" else "",
+                                  quote(top.as_posix()))
 
 
 def is_git_worktree(repo: Path) -> bool:
@@ -852,6 +859,13 @@ def agents_reference(name: str, line: str) -> bool:
     return AGENTS_RE.search(line) is not None
 
 
+def _git_input(args: list[str], data: bytes) -> bytes:
+    out = subprocess.run(["git", *args], input=data, capture_output=True)
+    if out.returncode != 0:
+        raise CannotCheck("git %s failed: %s" % (args[-2], out.stderr.decode("utf-8", "replace").strip()))
+    return out.stdout
+
+
 def _split0(blob: bytes) -> list[str]:
     return [f for f in blob.decode("utf-8", "surrogateescape").split("\0") if f]
 
@@ -919,28 +933,99 @@ def enumerate_files(repo: Path) -> tuple[list[str], str]:
         "NO ignore rules applied, only a built-in prune list)")
 
 
-def unpushed_commits(repo: Path) -> set[str]:
-    """Commits reachable from HEAD and from no remote-tracking branch: what the
+def unpushed_commits(repo: Path, revs: tuple[str, ...] = ()) -> set[str]:
+    """Commits reachable from HEAD (or `revs`) and from no remote-tracking branch: what the
     next push would publish (every commit, when there is no remote)."""
-    out = _git(["-C", str(repo), "rev-list", "HEAD", "--not", "--remotes"])
+    out = _git(["-C", str(repo), "rev-list", "HEAD", *revs, "--not", "--remotes"])
     if out.returncode != 0:
         return set()
     return set(out.stdout.decode("ascii", "replace").split())
 
 
+def pushed_revs(lines: str) -> tuple[str, ...]:
+    """The local object ids in what git gives a pre-push hook (`<ref> <id> <ref> <id>` lines); a deletion's
+    all-zero id is left out."""
+    fields = (line.split() for line in lines.splitlines())
+    return tuple(f[1] for f in fields if len(f) == 4 and f[1].strip("0"))
+
+
+def unpushed_blobs(repo: Path, revs: tuple[str, ...] = ()) -> list[tuple[str, dict[str, bytes]]]:
+    """(commit, {path: content}) for every file the unpushed commits added or changed, oldest first: a later
+    commit that takes a leak out again does not take it out of what the push publishes."""
+    out = _git(["-C", str(repo), "-c", "core.quotePath=off", "-c", "log.showRoot=true", "log", "--reverse",
+                "--raw", "-c", "--no-renames", "--no-abbrev", "--format=%x01%H", "HEAD", *revs,
+                "--not", "--remotes"])
+    if out.returncode != 0:  # no commits yet
+        return []
+    found: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    commit = ""
+    for line in out.stdout.decode("utf-8", "surrogateescape").split("\n"):
+        if line.startswith("\x01"):
+            commit = line[1:].strip()
+        elif line.startswith(":"):
+            meta, _, path = line.partition("\t")
+            parents = len(meta) - len(meta.lstrip(":"))
+            fields = meta.lstrip(":").split(" ")
+            mode, blob = fields[parents], fields[2 * parents + 1]
+            # Not a link, not a submodule, not a deletion.
+            if mode.startswith("100") and blob.strip("0") and (blob, path) not in seen:
+                seen.add((blob, path))
+                found.append((commit, blob, path))
+    if not found:
+        return []
+    batch = _git_input(["-C", str(repo), "cat-file", "--batch"],
+                       "".join("%s\n" % blob for blob in sorted({b for _, b, _ in found})).encode("ascii"))
+    contents: dict[str, bytes] = {}
+    at = 0
+    while at < len(batch):
+        end = batch.index(b"\n", at)
+        header = batch[at:end].split()
+        at = end + 1
+        if len(header) == 3:
+            size = int(header[2])
+            contents[header[0].decode("ascii")] = batch[at:at + size]
+            at += size + 1
+    commits: OrderedDict[str, dict[str, bytes]] = OrderedDict()
+    for commit, blob, path in found:
+        if blob in contents:
+            commits.setdefault(commit, {})[path] = contents[blob]
+    return list(commits.items())
+
+
+def history_hits(repo: Path, tree_hits: list[str], revs: tuple[str, ...], scan) -> tuple[list[str], int]:
+    """(hits `commit <id> <path>:<line>: <what>`, blobs scanned) in what the unpushed commits add. `scan(paths,
+    load)` is `scan_tree` over them; a hit the tree already reports for that path is not repeated."""
+    def key(hit: str) -> tuple[str, str]:
+        match = HIT_RE.match(hit)
+        return (match.group("rel"), match.group("what")) if match else (hit, "")
+
+    known = {key(hit) for hit in tree_hits}
+    hits: list[str] = []
+    scanned = 0
+    for commit, files in unpushed_blobs(repo, revs):
+        scanned += len(files)
+        for hit in scan(list(files), files.get):
+            if key(hit) not in known:
+                known.add(key(hit))
+                hits.append("commit %s %s" % (commit[:12], hit))
+    return hits, scanned
+
+
 def scan_commits(repo: Path, plan_re=None, full: bool = False,
                  allow_coauthor: bool = False,
-                 allow: AllowFile | None = None) -> tuple[list[tuple[str, str, str]], int, int]:
+                 allow: AllowFile | None = None,
+                 revs: tuple[str, ...] = ()) -> tuple[list[tuple[str, str, str]], int, int]:
     """Commit messages: every one for attribution trailers, and the unpushed
     ones (every one with ``full``) for the tree's private-note patterns too --
     a pushed message can only be fixed by rewriting history.
 
     (hits as (sha, kind, matched text), commits examined, commits checked for
     the private-note patterns)."""
-    out = _git(["-C", str(repo), "log", "--format=%x01%H%x02%B"])
+    out = _git(["-C", str(repo), "log", "--format=%x01%H%x02%B", "HEAD", *revs])
     if out.returncode != 0:  # no commits yet
         return [], 0, 0
-    unpushed = None if full else unpushed_commits(repo)
+    unpushed = None if full else unpushed_commits(repo, revs)
     hits: list[tuple[str, str, str]] = []
     examined = checked = 0
     for record in out.stdout.decode("utf-8", "replace").split("\x01"):
@@ -985,8 +1070,9 @@ def scan_tree(repo: Path, files: list[str], plan_re, generic_re,
               infra: list[tuple[str, re.Pattern]] | None = None,
               own: list[str] | None = None,
               agents_allow: list[str] | None = None,
-              allow: AllowFile | None = None):
-    """(hits, warnings, files read, files skipped).
+              allow: AllowFile | None = None,
+              load=None):
+    """(hits, warnings, files read, files skipped). `load(rel)` gives a file's bytes in place of the tree's.
 
     `allow` is the committed `.leak-check-allow` (`load_allow`); it counts what it allows on its entries.
 
@@ -1008,10 +1094,10 @@ def scan_tree(repo: Path, files: list[str], plan_re, generic_re,
         path = repo / rel
         if path.name in SKIP_NAMES:
             continue
-        if not path.is_file() or path.is_symlink():
+        if load is None and (not path.is_file() or path.is_symlink()):
             continue
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8") if load is None else load(rel).decode("utf-8")
         except (UnicodeDecodeError, OSError):
             skipped += 1  # binary or unreadable
             continue
@@ -1095,6 +1181,11 @@ class LeakCheck(LoggingArgs, Cmd):
      "blocks the git operation on a failure. An existing hook that this did not write "
      "is never replaced.")
     ("--install-hook",)
+
+    pushed: bool = False
+    ("Also scan what is being pushed, read from standard input as git gives it to a pre-push hook "
+     "(the installed one passes this).")
+    ("--pushed",)
 
     full: bool = False
     ("Check every commit message for private-note patterns, not only the commits "
@@ -1192,10 +1283,24 @@ class LeakCheck(LoggingArgs, Cmd):
             repo, files, alternation(distinctive), alternation(generic),
             personal, allowlist, infra, own=own, agents_allow=agents_allow, allow=allow)
         commit_hits: list[tuple[str, str, str]] = []
-        commits = checked = 0
+        commits = checked = blobs = 0
         if is_git_worktree(repo):
+            revs = pushed_revs(sys.stdin.read()) if self.pushed else ()
             commit_hits, commits, checked = scan_commits(
-                repo, alternation(distinctive), self.full, self._allow_coauthor, allow)
+                repo, alternation(distinctive), self.full, self._allow_coauthor, allow, revs)
+            # An allowance's counts are about the tree, so history counts on its own copy.
+            history_allow = load_allow(repo)
+
+            def scan(paths, load):
+                return scan_tree(repo, paths, alternation(distinctive), None, personal, allowlist, infra,
+                                 own=own, agents_allow=agents_allow, allow=history_allow, load=load)[0]
+
+            try:
+                added, blobs = history_hits(repo, hits, revs, scan)
+            except CannotCheck as exc:
+                print("\nCANNOT CHECK: %s" % exc)
+                return EXIT_CANNOT_CHECK
+            hits += added
         hits, commit_hits, exempted = split_exempt(hits, commit_hits, self._exempt)
 
         print("files:    %d listed, %d read, %d skipped (binary or unreadable)"
@@ -1206,6 +1311,7 @@ class LeakCheck(LoggingArgs, Cmd):
               % (len(distinctive) + len(generic), len(distinctive), len(generic),
                  len(personal), len(infra)))
         print(self._commits_line(commits, checked))
+        print("history:  %d file version(s) added by unpushed commits scanned" % blobs)
         print()
 
         tag = "[ships-nowhere] " if optout_state == "honoured" else ""
@@ -1295,7 +1401,7 @@ class LeakCheck(LoggingArgs, Cmd):
         if hook.exists() and HOOK_MARK not in hook.read_text(encoding="utf-8", errors="replace"):
             print("error: %s exists and was not written by leak-check; add the command "
                   "below to it yourself, or remove it:\n  %s"
-                  % (hook, _hook_command(top)), file=sys.stderr)
+                  % (hook, _hook_command(top, self.install_hook)), file=sys.stderr)
             return EXIT_USAGE
         hook.parent.mkdir(parents=True, exist_ok=True)
         body = "\n".join([
@@ -1307,7 +1413,7 @@ class LeakCheck(LoggingArgs, Cmd):
             '  echo "leak-check: gate skipped (%s=off)" >&2' % HOOK_OFF_ENV,
             "  exit 0",
             "fi",
-            "exec " + _hook_command(top),
+            "exec " + _hook_command(top, self.install_hook),
             ""])
         with open(hook, "w", encoding="utf-8", newline="") as handle:
             handle.write(body)

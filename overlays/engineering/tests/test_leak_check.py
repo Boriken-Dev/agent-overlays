@@ -1068,6 +1068,47 @@ class BarePlanNames(Base):
             self.assertIn("%s:1: plan label" % name, out)
 
 
+class UnpushedHistory(Base):
+    def fixed_on_top(self) -> Path:
+        crate = self.repo(("src/lib.rs", "// clean\n"))
+        git(crate, "add", ".")
+        git(crate, "commit", "-q", "-m", "init")
+        git(crate, "remote", "add", "origin", "https://example.invalid/x.git")
+        git(crate, "update-ref", "refs/remotes/origin/main", "HEAD")
+        for text in ("// built on %s\n" % INFRA_HIT, "// clean again\n"):
+            write(crate / "src/lib.rs", text)
+            git(crate, "commit", "-q", "-am", "change")
+        return crate
+
+    def test_a_leak_fixed_by_a_later_commit_is_still_a_hit(self) -> None:
+        crate = self.fixed_on_top()
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertIn("src/lib.rs:1: internal infra [%s]" % INFRA_ID, out)
+        self.assertIn("commit ", out)
+
+    def test_pushed_history_is_left_alone(self) -> None:
+        crate = self.fixed_on_top()
+        git(crate, "update-ref", "refs/remotes/origin/main", "HEAD")
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+
+    def test_the_installed_pre_push_hook_checks_the_branch_being_pushed(self) -> None:
+        crate = self.fixed_on_top()
+        git(crate, "branch", "side")
+        git(crate, "reset", "-q", "--hard", "refs/remotes/origin/main")
+        self.assertEqual(run(str(crate), "--install-hook", "pre-push")[0], leak_check.EXIT_OK)
+        hook = (crate / ".git" / "hooks" / "pre-push").read_text(encoding="utf-8")
+        self.assertIn("--pushed", hook)
+        sha = subprocess.run(["git", "-C", str(crate), "rev-parse", "side"], capture_output=True,
+                             text=True, env=GIT_ENV).stdout.strip()
+        line = "refs/heads/side %s refs/heads/side %s\n" % (sha, "0" * 40)
+        with __import__("unittest.mock").mock.patch.object(sys, "stdin", io.StringIO(line)):
+            code, out = self.scan(crate, "--pushed")
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertIn(INFRA_ID, out)
+
+
 class Gate(Base):
     def test_gate_fails_a_verdict_with_a_class_that_did_not_run(self) -> None:
         crate = self.repo(("src/lib.rs", "// nothing private here\n"))
