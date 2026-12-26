@@ -209,8 +209,8 @@ the default branch). Needs `gh`, authenticated, with admin rights. Failures are 
 
 ### `repo-guard` (release overlay)
 
-`repo-guard commit|push|deps|ci`: commit and push under the configured identity with the commit-message rule, refresh a
-deps branch, run CI once. See `$RELEASE_OVERLAY_ROOT/kb/RELEASE.md`.
+`repo-guard commit|push|deps|ci|watch`: commit and push under the configured identity with the commit-message rule,
+refresh a deps branch, run CI once, follow a commit's runs. See `$RELEASE_OVERLAY_ROOT/kb/RELEASE.md`.
 
 ## The commit-message rule
 

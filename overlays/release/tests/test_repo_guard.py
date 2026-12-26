@@ -522,3 +522,71 @@ def test_scan_allow_needs_every_path_of_the_blob(world, capsys, other):
     assert main("push", "-C", work) == 1
     assert f"{other}" in capsys.readouterr().out
     assert remote_main(bare) == before
+
+
+# --- push --branch ------------------------------------------------------------------------------------------
+
+
+def test_push_branch_publishes_to_that_branch_only_and_fast_forwards(world, capsys):
+    work, bare = world
+    before = remote_main(bare)
+    tip = commit_file(work, "d.txt", "chore: deps")
+    assert main("push", "-C", work, "--branch", "deps") == 0
+    assert git(bare, "rev-parse", "deps") == tip and remote_main(bare) == before
+    git(work, "reset", "-q", "--hard", "HEAD~1")
+    commit_file(work, "e.txt", "chore: other")
+    assert main("push", "-C", work, "--branch", "deps") == 1
+    assert "not a fast-forward of origin/deps" in capsys.readouterr().err
+    assert git(bare, "rev-parse", "deps") == tip
+
+
+def test_push_branch_runs_the_same_checks(world, capsys, monkeypatch):
+    work, bare = world
+    commit_file(work, "d.txt", "chore: deps", plain=True)
+    assert main("push", "-C", work, "--branch", "deps") == 1
+    assert "is by Someone Else" in capsys.readouterr().err
+    git(work, "reset", "-q", "--hard", "HEAD~1")
+    commit_file(work, "d.txt", "chore: deps")
+    monkeypatch.setenv("LEAK_VERDICT", "FAIL (1 hits)")
+    assert main("push", "-C", work, "--branch", "deps") == 1
+    assert git(bare, "branch", "--list", "deps") == ""
+
+
+# --- watch --------------------------------------------------------------------------------------------------
+
+
+def run_watch(work, listings, jobs, extra=()):
+    args = guard.build_parser().parse_args(["watch", "-C", str(work), *extra])
+    return guard.cmd_watch(args, runs_of=lambda sha, repo: listings.pop(0) if len(listings) > 1 else listings[0],
+                           jobs_of=jobs, sleep=lambda s: None)
+
+
+def one_run(number, name, status="completed"):
+    return {"databaseId": number, "workflowName": name, "status": status}
+
+
+def test_watch_follows_every_run_and_names_the_failed_jobs_last(world, capsys):
+    work, _ = world
+    listings = [[], [one_run(1, "Test", "in_progress")], [one_run(1, "Test"), one_run(2, "Docs", "queued")],
+                [one_run(1, "Test"), one_run(2, "Docs")]]
+    results = {1: ("failure", [("linux", "success"), ("pyz smoke", "failure")], "boom"),
+               2: ("success", [("pages", "success")], "")}
+    assert run_watch(work, listings, lambda run_id, repo: results[run_id]) == 1
+    out = capsys.readouterr().out
+    assert "Docs (run 2): success" in out
+    assert out.strip().splitlines()[-1] == "FAILED: Test / pyz smoke (failure)"
+
+
+def test_watch_passes_when_every_run_does(world, capsys):
+    work, _ = world
+    assert run_watch(work, [[one_run(1, "Test")]], lambda *a: ("success", [("linux", "success")], "")) == 0
+    assert "PASSED: 1 run(s)" in capsys.readouterr().out
+
+
+def test_watch_fails_with_no_run_or_one_that_never_ends(world, capsys):
+    work, _ = world
+    never = ["--find-timeout", "10", "--timeout", "10", "--every", "5"]
+    assert run_watch(work, [[]], None, never) == 1
+    assert "no workflow run" in capsys.readouterr().out
+    assert run_watch(work, [[one_run(3, "Test", "in_progress")]], None, never) == 1
+    assert "still running after 10s: Test (3)" in capsys.readouterr().out

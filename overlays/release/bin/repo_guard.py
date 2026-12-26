@@ -1,9 +1,10 @@
 """repo-guard: commit to and push a repository's main under one identity, keep its deps branch in step, run CI once.
 
     repo-guard commit [-C DIR] -m MSG [-a] [PATH...]
-    repo-guard push   [-C DIR] [--no-deps]
+    repo-guard push   [-C DIR] [--no-deps | --branch NAME]
     repo-guard deps   [-C DIR]
     repo-guard ci     [-C DIR] [--ref REF] [--timeout S] [--find-timeout S] [--every S] TOPIC
+    repo-guard watch  [-C DIR] [--timeout S] [--find-timeout S] [--every S] [REF]
 
 `commit` refuses a message carrying agent attribution (a `Co-Authored-By:` naming a model or an assistant, a
 `*-Session:` trailer, a session URL, a "Generated with" footer) and commits as the configured identity.
@@ -13,12 +14,18 @@ HEAD fast-forwards REMOTE/MAIN, the engineering overlay's `leak-check` script, t
 `pre_push` command; then pushes `HEAD:MAIN` and fast-forwards the `checkout` when one is set. When
 `tools/build.cfg` has a `[deps]` table and a lock file it names changed, `deps` follows.
 
+`push --branch NAME` pushes HEAD to NAME instead (a deps branch a repository fills itself), with the same checks
+and the same fast-forward rule against REMOTE/NAME; a new branch has every commit not yet on the remote checked.
+
 `deps` runs `tools/build.py deps refresh`, scans the deps checkout, pushes the deps branch and then main, and
 appends one line to the `log` file when one is set.
 
 `ci` tags REF as `ci-TOPIC-<UTC yyyymmddHHMMSS>`, pushes the tag, waits for the run through the release host,
 prints each job's conclusion and the failed steps' last lines, and deletes the tag locally and on the remote
 even when the run failed or waiting was interrupted. Exit 0 only when the run succeeded.
+
+`watch` follows every workflow run of REF's commit (default HEAD; GitHub only) until all have finished, prints
+each run's jobs, and names every job that did not succeed in its last line. Exit 0 only when none failed.
 
 Configuration (the schema is in the engineering overlay's kb/AGENT_TOOLS.md):
     ~/.agents/agent-tools.local.toml   [identity] name, email
@@ -195,11 +202,11 @@ def cmd_commit(args: argparse.Namespace) -> None:
 # --- push -----------------------------------------------------------------------------------------------------
 
 
-def check_commits(guard: Guard, before: str, head: str) -> None:
-    """Every commit in before..head: the identity on both ends and a message without attribution."""
+def check_commits(guard: Guard, revs: list[str]) -> None:
+    """Every commit `rev-list` gives for `revs`: the identity on both ends and a message without attribution."""
     name, email = guard.identity
     want = f"{name} <{email}>"
-    for sha in git(guard.repo, "rev-list", "--reverse", f"{before}..{head}").splitlines():
+    for sha in git(guard.repo, "rev-list", "--reverse", *revs).splitlines():
         author, committer, body = git(guard.repo, "show", "-s", "--format=%an <%ae>%x00%cn <%ce>%x00%B", sha).split("\0", 2)
         if author.strip() != want or committer.strip() != want:
             raise Refused(f"commit {sha[:10]} is by {author.strip()} / {committer.strip()}, not {want}")
@@ -348,7 +355,46 @@ def fast_forward_checkout(guard: Guard) -> None:
 def cmd_push(args: argparse.Namespace) -> None:
     guard = Guard(args.C)
     guard.identity  # a missing identity is reported before anything runs
-    push_main(guard, deps=not args.no_deps)
+    if args.branch and args.branch != guard.main:
+        push_branch(guard, args.branch)
+    else:
+        push_main(guard, deps=not args.no_deps)
+
+
+def check_push(guard: Guard, upstream: str, before: str | None, head: str) -> None:
+    """Everything a push passes: a clean tree, a fast-forward of `upstream` (at `before`; None when it does not
+    exist yet), the commits, `leak-check`, the blob scan and the project's own commands."""
+    repo = guard.repo
+    if git(repo, "status", "--porcelain", "--untracked-files=no"):
+        raise Refused(f"{repo} has uncommitted changes")
+    if before is not None and run(["git", "-C", repo, "merge-base", "--is-ancestor", before, head],
+                                  check=False).returncode != 0:
+        raise Refused(f"HEAD is not a fast-forward of {upstream}")
+    if head != before:
+        check_commits(guard, [f"{before}..{head}"] if before else [head, "--not", f"--remotes={guard.remote}"])
+    leak_check(guard)
+    blob_scan(guard, "--all-refs")
+    for extra in guard.config.get("repo_guard", "pre_push", []):
+        run(extra if isinstance(extra, list) else shlex.split(extra), cwd=repo)
+
+
+def push_branch(guard: Guard, branch: str) -> None:
+    repo, remote = guard.repo, guard.remote
+    if run(["git", "check-ref-format", "--branch", branch], check=False, capture=True).returncode != 0:
+        raise Refused(f"{branch!r} is not a branch name")
+    git(repo, "fetch", "-q", "--prune", remote)
+    upstream = f"{remote}/{branch}"
+    found = run(["git", "-C", repo, "rev-parse", "--verify", "-q", f"refs/remotes/{upstream}"],
+                check=False, capture=True)
+    before = found.stdout.strip() if found.returncode == 0 else None
+    head = git(repo, "rev-parse", "HEAD")
+    check_push(guard, upstream, before, head)
+    if head == before:
+        print(f"nothing to push: {branch} is {git(repo, 'log', '--oneline', '-1', upstream)}")
+        return
+    run(["git", "-C", repo, "push", remote, f"HEAD:refs/heads/{branch}"])
+    git(repo, "fetch", "-q", remote)
+    print(f"{branch}:", git(repo, "log", "--oneline", "-1", upstream))
 
 
 def push_main(guard: Guard, deps: bool) -> None:
@@ -357,16 +403,7 @@ def push_main(guard: Guard, deps: bool) -> None:
     upstream = f"{remote}/{main}"
     before = git(repo, "rev-parse", upstream)
     head = git(repo, "rev-parse", "HEAD")
-    if git(repo, "status", "--porcelain", "--untracked-files=no"):
-        raise Refused(f"{repo} has uncommitted changes")
-    if run(["git", "-C", repo, "merge-base", "--is-ancestor", before, head], check=False).returncode != 0:
-        raise Refused(f"HEAD is not a fast-forward of {upstream}")
-    if head != before:
-        check_commits(guard, before, head)
-    leak_check(guard)
-    blob_scan(guard, "--all-refs")
-    for extra in guard.config.get("repo_guard", "pre_push", []):
-        run(extra if isinstance(extra, list) else shlex.split(extra), cwd=repo)
+    check_push(guard, upstream, before, head)
     if head == before:
         print(f"nothing to push: {main} is {git(repo, 'log', '--oneline', '-1', upstream)}")
     else:
@@ -499,6 +536,76 @@ def wait_for_run(host: ReleaseHost, tag: str, find_timeout: int, timeout: int, e
         waited += every
 
 
+# --- watch ----------------------------------------------------------------------------------------------------
+
+PASSING = ("success", "skipped", "neutral")
+
+
+def github_runs(sha: str, repo: Path) -> list[dict[str, Any]]:
+    """Every workflow run of a commit: `databaseId`, `status`, `workflowName`."""
+    gh = shutil.which("gh")
+    if not gh:
+        raise Refused("gh is not installed")
+    out = subprocess.run([gh, "run", "list", "--commit", sha, "--limit", "100", "--json",
+                          "databaseId,status,workflowName"], cwd=repo, capture_output=True, text=True,
+                         encoding="utf-8", errors="replace")
+    if out.returncode != 0:
+        raise Refused(f"gh run list: {out.stderr.strip()}")
+    import json
+    return json.loads(out.stdout or "[]")
+
+
+def cmd_watch(args: argparse.Namespace, runs_of: Callable[[str, Path], list[dict[str, Any]]] | None = None,
+              jobs_of: Callable[[Any, Path], tuple[str, list[tuple[str, str]], str]] = github_jobs,
+              sleep: Callable[[float], None] = time.sleep) -> int:
+    guard = Guard(args.C)
+    repo = guard.repo
+    cfg = guard.config
+    timeout = args.timeout if args.timeout is not None else cfg.get("repo_guard", "ci_timeout", DEFAULT_CI_TIMEOUT)
+    find_timeout = (args.find_timeout if args.find_timeout is not None
+                    else cfg.get("repo_guard", "ci_find_timeout", DEFAULT_CI_FIND_TIMEOUT))
+    if runs_of is None:
+        host = ReleaseHost.from_remote(git(repo, "remote", "get-url", guard.remote))
+        if host is None or host.name != "github":
+            raise Refused(f"watch needs the {guard.remote} remote on GitHub")
+        runs_of = github_runs
+    sha = git(repo, "rev-parse", "--verify", f"{args.ref}^{{commit}}")
+    waited, finished = 0.0, None
+    while True:
+        runs = runs_of(sha, repo)
+        running = [r for r in runs if r.get("status") != "completed"]
+        ids = sorted(r["databaseId"] for r in runs)
+        if runs and not running and ids == finished:
+            break  # the same finished runs twice: no workflow started another
+        finished = ids if runs and not running else None
+        if not runs and waited >= find_timeout:
+            print(f"FAILED: no workflow run for {sha[:10]} after {waited:g}s")
+            return 1
+        if waited >= timeout:
+            names = ", ".join(f"{r.get('workflowName', '?')} ({r['databaseId']})" for r in running)
+            print(f"FAILED: still running after {waited:g}s: {names}")
+            return 1
+        sleep(args.every)
+        waited += args.every
+    failed: list[str] = []
+    for item in sorted(runs, key=lambda r: r["databaseId"]):
+        name, run_id = item.get("workflowName", "?"), item["databaseId"]
+        conclusion, jobs, tail = jobs_of(run_id, repo)
+        print(f"{name} (run {run_id}): {conclusion}")
+        for job, outcome in jobs:
+            print(f"  {job}: {outcome}")
+        if tail:
+            print(tail)
+        bad = [f"{name} / {job} ({outcome})" for job, outcome in jobs if outcome not in PASSING]
+        # A run can fail with no failed job (a workflow that did not start, or jobs that could not be read).
+        failed += bad or ([] if conclusion in PASSING else [f"{name} ({conclusion})"])
+    if failed:
+        print("FAILED: " + "; ".join(failed))
+        return 1
+    print(f"PASSED: {len(runs)} run(s) of {sha[:10]}")
+    return 0
+
+
 # --- command line ---------------------------------------------------------------------------------------------
 
 
@@ -515,6 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
     push = sub.add_parser("push", help="check, push HEAD to main, fast-forward the checkout, refresh deps when a lock changed")
     push.add_argument("-C", default=here, metavar="DIR")
     push.add_argument("--no-deps", action="store_true", help="do not refresh the deps branch")
+    push.add_argument("--branch", metavar="NAME", help="push HEAD to this branch instead of main, with the same checks")
     deps = sub.add_parser("deps", help="refresh and push the deps branch, then main")
     deps.add_argument("-C", default=here, metavar="DIR")
     ci = sub.add_parser("ci", help="tag, push, watch the run, print each job, delete the tag")
@@ -524,6 +632,12 @@ def build_parser() -> argparse.ArgumentParser:
     ci.add_argument("--find-timeout", type=int, help="seconds to wait for the host to start the run (default: [repo_guard] ci_find_timeout, else %d)" % DEFAULT_CI_FIND_TIMEOUT)
     ci.add_argument("--every", type=float, default=DEFAULT_EVERY, help="seconds between looks for the run (default %(default)s)")
     ci.add_argument("topic", help="the middle of the tag name: ci-TOPIC-<UTC time>")
+    watch = sub.add_parser("watch", help="follow every workflow run of a commit and name the jobs that failed")
+    watch.add_argument("-C", default=here, metavar="DIR")
+    watch.add_argument("--timeout", type=int, help="seconds to wait for the runs (default: [repo_guard] ci_timeout, else %d)" % DEFAULT_CI_TIMEOUT)
+    watch.add_argument("--find-timeout", type=int, help="seconds to wait for a run to appear (default: [repo_guard] ci_find_timeout, else %d)" % DEFAULT_CI_FIND_TIMEOUT)
+    watch.add_argument("--every", type=float, default=DEFAULT_EVERY, help="seconds between looks (default %(default)s)")
+    watch.add_argument("ref", nargs="?", default="HEAD", help="the commit whose runs are followed (default: HEAD)")
     return parser
 
 
@@ -536,6 +650,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd_push(args)
         elif args.command == "deps":
             cmd_deps(args)
+        elif args.command == "watch":
+            return cmd_watch(args)
         else:
             return cmd_ci(args)
     except Refused as error:

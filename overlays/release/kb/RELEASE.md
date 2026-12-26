@@ -65,6 +65,9 @@ for the tag and prints a one-line verdict. The host is auto-detected from
   unavailable", no crash. `gitlabq` is an optional external tool, not vendored.
 - **Unknown host** → `status: unknown`, never crashes.
 
+To follow the runs of a push by hand, use `repo-guard watch`, not `gh run watch` piped through `tail`: a commit can
+have several runs, and the last lines can show one that passed while another failed.
+
 All hosts return the same shape:
 `{status: success|failed|unknown|error, message: "...", ...extras}`.
 
@@ -76,9 +79,10 @@ project's.
 
 ```text
 repo-guard commit [-C DIR] -m MSG [-a] [PATH...]
-repo-guard push   [-C DIR] [--no-deps]
+repo-guard push   [-C DIR] [--no-deps | --branch NAME]
 repo-guard deps   [-C DIR]
 repo-guard ci     [-C DIR] [--ref REF] [--timeout S] [--find-timeout S] [--every S] TOPIC
+repo-guard watch  [-C DIR] [--timeout S] [--find-timeout S] [--every S] [REF]
 ```
 
 - `commit` refuses a message carrying agent attribution (a `Co-Authored-By:` naming a model or an assistant, a `*-Session:`
@@ -90,11 +94,15 @@ repo-guard ci     [-C DIR] [--ref REF] [--timeout S] [--find-timeout S] [--every
   table and a file it names changed, `deps` follows. The files are each `[[deps.vendor]]` `lock` (`[deps] cargo_lock` when
   no vendor is listed), the `[sdk] lock` (default `tools/sdk.lock`) when a vendor is an `item`, `[deps.pub] lock`, each
   `[[deps.tree]]` `pin` and `[deps.cdn] index`. With nothing to push it still runs the checks.
+- `push --branch NAME` pushes HEAD to `NAME` instead, with the same checks and fast-forward rule against `REMOTE/NAME` (a
+  new branch has every commit not yet on the remote checked): a deps branch of a repository without `tools/build.py`.
 - `deps` runs `tools/build.py deps refresh`, scans the deps checkout, pushes the deps branch and then main, and appends a line to
   `[repo_guard] log`.
 - `ci` tags `REF` (default main) as `ci-TOPIC-<UTC yyyymmddHHMMSS>`, pushes it, waits for the run through the release host,
   prints each job's conclusion and the failed steps' last lines, and deletes the tag locally and on the remote even when the run
   fails. Exit 0 only when the run succeeded.
+- `watch` follows every workflow run of `REF`'s commit (default HEAD; GitHub only) until all finish, prints each run's jobs,
+  and names each job that did not succeed in its last line. Exit 0 only when none failed.
 
 Exit codes: 0 ok, 1 refused or failed, 2 configuration or usage.
 
