@@ -176,6 +176,23 @@ def test_dart_tests_are_those_that_import_a_changed_file_directly_or_through_one
                      "PLAN flutter_2: flutter test --no-pub test/slow_test.dart"]
 
 
+def test_a_change_in_a_package_the_app_takes_by_path_selects_the_tests_that_reach_it(repo, tmp_path):
+    dart_app(repo)
+    app, shared = repo / "app", repo / "clients" / "shared"
+    (shared / "lib").mkdir(parents=True)
+    (shared / "pubspec.yaml").write_text("name: shared\n", encoding="utf-8")
+    (shared / "lib" / "rules.dart").write_text("class R {}\n", encoding="utf-8")
+    (shared / "lib" / "unused.dart").write_text("class U {}\n", encoding="utf-8")
+    pubspec = (app / "pubspec.yaml").read_text(encoding="utf-8")
+    (app / "pubspec.yaml").write_text(pubspec + "dependencies:\n  shared:\n    path: ../clients/shared\n", encoding="utf-8")
+    # model.dart passes it on, page.dart imports model.dart, page_test.dart imports page.dart.
+    (app / "lib" / "model.dart").write_text("export 'package:shared/rules.dart';\n", encoding="utf-8")
+    why: list[str] = []
+    assert _select.dart_tests(app, ["../clients/shared/lib/rules.dart"], why) == [
+        "test/model_test.dart", "test/page_test.dart", "test/slow_test.dart"]
+    assert _select.dart_tests(app, ["../clients/shared/lib/unused.dart"], why) == []
+
+
 def test_an_asset_a_test_names_selects_that_test_and_an_l10n_change_selects_all(repo, tmp_path):
     dart_app(repo)
     change(repo, "app/assets/logo.svg")

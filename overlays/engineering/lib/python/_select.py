@@ -2,7 +2,8 @@
 
 Two selectors, both a step's `select` table, both pure over the changed paths and the files on disk:
 
-* `dart = "app"`: the Dart or Flutter tests under that folder that import a changed file (one level of `lib` between),
+* `dart = "app"`: the Dart or Flutter tests under that folder that import a changed file, its own or of a package the
+  app takes by `path:` (one level of `lib` between),
   or are themselves changed, or name a changed asset or golden; all of them after a `pubspec`, `l10n.yaml` or
   `.arb` change. The run command holds `{tests}`, replaced by the files relative to the folder.
 * `map = [{ match = REGEX, test = TEMPLATE }]`: a changed path matching a regex is tested by the file its template
@@ -19,6 +20,7 @@ Standard library only.
 from __future__ import annotations
 
 import fnmatch
+import posixpath
 import re
 from pathlib import Path
 from typing import Any
@@ -73,27 +75,49 @@ def _norm(path: str) -> str:
     return "/".join(parts)
 
 
-def dart_graph(app: Path) -> dict[str, set[str]]:
-    """file -> the files of the project it imports, relative to `app`, for every Dart file under lib/ and test/."""
-    pkg = re.search(r"^name:\s*(\S+)", (app / "pubspec.yaml").read_text(encoding="utf-8"), re.M).group(1)
+def dart_packages(app: Path) -> dict[str, str]:
+    """name -> the folder relative to `app` (`""` for the app, `../x` beside it) of the app and of each package its
+    `pubspec.yaml` takes by `path:` from the same repository."""
+    text = (app / "pubspec.yaml").read_text(encoding="utf-8")
+    found = {re.search(r"^name:\s*(\S+)", text, re.M).group(1): ""}
+    for name, path in re.findall(r"^  ([a-z0-9_]+):\s*(?:#.*)?\n    path:\s*[\"']?([^\s\"'#]+)", text, re.M):
+        if not Path(path).is_absolute() and (app / path / "pubspec.yaml").is_file():
+            found[name] = posixpath.normpath(path)
+    return found
+
+
+def dart_graph(app: Path, exports: dict[str, set[str]] | None = None) -> dict[str, set[str]]:
+    """file -> the files of the project it imports, relative to `app`, for every Dart file under lib/ and test/ and under
+    the lib/ of a package beside the app (`dart_packages`). `exports` is given what each file exports."""
+    packages = dart_packages(app)
     edges: dict[str, set[str]] = {}
-    for sub in ("lib", "test"):
+    for sub in ("lib", "test", *(f"{folder}/lib" for folder in packages.values() if folder)):
         for path in (app / sub).rglob("*.dart"):
-            rel = path.relative_to(app).as_posix()
+            rel = posixpath.join(sub, path.relative_to(app / sub).as_posix())
             found = set()
-            for stmt in DART_STMT.findall(path.read_text(encoding="utf-8", errors="replace")):
-                for lit in DART_LIT.findall(stmt):
-                    if lit.startswith(f"package:{pkg}/"):
-                        found.add("lib/" + lit[len(f"package:{pkg}/"):])
-                    elif lit.endswith(".dart") and not lit.startswith(("dart:", "package:")):
-                        found.add(_norm((Path(rel).parent / lit).as_posix()))
+            for whole in DART_STMT.finditer(path.read_text(encoding="utf-8", errors="replace")):
+                for lit in DART_LIT.findall(whole.group(1)):
+                    name, _, rest = lit.removeprefix("package:").partition("/")
+                    if lit.startswith("package:"):
+                        if name not in packages:
+                            continue
+                        target = posixpath.join(packages[name], "lib", rest)
+                    elif lit.endswith(".dart") and not lit.startswith("dart:"):
+                        target = posixpath.normpath(posixpath.join(posixpath.dirname(rel), lit))
+                    else:
+                        continue
+                    found.add(target)
+                    if exports is not None and whole.group(0).lstrip().startswith("export"):
+                        exports.setdefault(rel, set()).add(target)
             edges[rel] = found
     return edges
 
 
 def dart_tests(app: Path, appfiles: list[str], why: list[str]) -> list[str]:
-    """The test files under `app` the changed files (relative to `app`) reach."""
-    edges = dart_graph(app)
+    """The test files under `app` the changed files (relative to `app`) reach. A file that exports a changed one has changed
+    for whoever imports it."""
+    exports: dict[str, set[str]] = {}
+    edges = dart_graph(app, exports)
     tests = sorted(k for k in edges if k.startswith("test/") and k.endswith("_test.dart"))
     if any(f in DART_ALL or "l10n" in f.split("/") or f.endswith(".arb") for f in appfiles):
         why.append("flutter: pubspec or l10n changed: every test")
@@ -104,6 +128,8 @@ def dart_tests(app: Path, appfiles: list[str], why: list[str]) -> list[str]:
         if f in tests:
             chosen.add(f)
             why.append(f"flutter: {f} changed")
+    while passed_on := {k for k, v in exports.items() if v & changed} - changed:
+        changed |= passed_on
     first = {k for k, v in edges.items() if v & changed}  # a file that imports a changed one
     for t in tests:
         direct, via = edges[t] & changed, edges[t] & first
@@ -190,7 +216,9 @@ def expand(step: dict[str, Any], top: Path, changed: list[str], slow: Slow | Non
         if full:
             files = sorted(k for k in dart_graph(app) if k.startswith("test/") and k.endswith("_test.dart"))
         else:
-            files = dart_tests(app, [f[len(prefix):] for f in changed if f.startswith(prefix)], why)
+            beside = tuple(f"{top_rel}/" for name in dart_packages(app).values() if name
+                           if not (top_rel := posixpath.normpath(posixpath.join(folder, name))).startswith(".."))
+            files = dart_tests(app, [posixpath.relpath(f, folder) for f in changed if f.startswith((prefix, *beside))], why)
         files = [t for t in filter_tests(files, select) if Path(t).name not in skipped]
         regex = slow.name_regex() if slow and not full else ""
         if "{tests}" not in argv:
