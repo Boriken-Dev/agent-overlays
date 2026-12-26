@@ -27,6 +27,7 @@ from typing import Any, Optional
 
 import _closing
 from _records import (
+    _FRONTMATTER_RE,
     Record,
     coerce_attr_value,
     fail as _fail,
@@ -107,6 +108,58 @@ _LEGACY_FIELD_MAP = {
 }
 
 
+# How a status is written; the longer spelling of a pair comes first.
+_STATUS_SPELLINGS = {
+    "draft": "draft", "ready": "ready", "review": "review", "executing": "executing", "on-hold": "on-hold",
+    "on hold": "on-hold", "on_hold": "on-hold", "completed": "done", "complete": "done", "done": "done",
+}
+_STATUS_WORD_RE = re.compile(r"[*_`\s]*(%s)\b" % "|".join(_STATUS_SPELLINGS), re.IGNORECASE)
+_KEY_LINE_RE = re.compile(r"^[^\s:#-][^\s:]*:(\s|$)")
+
+
+def _status_word(raw: str) -> str:
+    """The status a `Status:` value starts with, or ""."""
+    found = _STATUS_WORD_RE.match(raw)
+    return _STATUS_SPELLINGS[found.group(1).lower()] if found else ""
+
+
+def _loses_frontmatter(text: str) -> bool:
+    """Whether a frontmatter holds a line that rewriting it would drop or mangle: each must be `key: value`, or an
+    item of the list under a key with no value."""
+    found = _FRONTMATTER_RE.match(text)
+    listing = False
+    for line in found.group(1).splitlines() if found else []:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if listing and re.match(r"^\s*-\s+", line):
+            continue
+        if not _KEY_LINE_RE.match(line):
+            return True
+        listing = not line.partition(":")[2].strip()
+    return False
+
+
+def _head_fields(lines: "list[str]") -> "list[tuple[int, str, str, bool]]":
+    """The legacy `Status:`, `Executor:`, ... lines before the first `## ` heading as (line, key, value, whole).
+    A value runs on over the lines that follow, up to a blank line, a heading or another field. It is `whole` when
+    the one line holds all of it (and a status says no more than its word): only then may the line be taken out."""
+    end = next((i for i, line in enumerate(lines) if line.startswith("## ")), len(lines))
+    found = []
+    for i in range(end):
+        match = _FIELD_RE.match(lines[i])
+        if not match or match.group(1) not in _LEGACY_FIELD_MAP:
+            continue
+        key = _LEGACY_FIELD_MAP[match.group(1)]
+        parts = [match.group(2).strip()]
+        for line in lines[i + 1:end]:
+            if not line.strip() or line.startswith("#") or _FIELD_RE.match(line):
+                break
+            parts.append(line.strip())
+        whole = len(parts) == 1 and bool(parts[0]) and (key != "status" or parts[0].lower() in _STATUS_SPELLINGS)
+        found.append((i, key, " ".join(p for p in parts if p), whole))
+    return found
+
+
 def _prose_lines(lines):
     """``lines`` without fenced code blocks and backtick spans."""
     fenced = False
@@ -179,29 +232,20 @@ class Item:
 
 
 def _split_legacy_head_fields(lines: "list[str]") -> "tuple[dict[str, str], list[str]]":
-    """Extract legacy ``Status: ...`` / ``Executor: ...`` lines before the first ``## `` heading."""
-    extracted: "dict[str, str]" = {}
-    head_end = len(lines)
-    for i, line in enumerate(lines):
-        if line.startswith("## "):
-            head_end = i
-            break
-    kept: "list[str]" = []
-    for i, line in enumerate(lines):
-        if i < head_end:
-            match = _FIELD_RE.match(line)
-            if match and match.group(1) in _LEGACY_FIELD_MAP:
-                key = _LEGACY_FIELD_MAP[match.group(1)]
-                extracted[key] = match.group(2).strip()
-                continue
-        kept.append(line)
-    # Collapse consecutive blank lines created by removing head fields
+    """Take out the head field lines that hold their whole value; every other line stays as it is."""
+    taken = {i: (key, value) for i, key, value, whole in _head_fields(lines) if whole}
     cleaned: "list[str]" = []
-    for line in kept:
-        if not line.strip() and cleaned and not cleaned[-1].strip():
+    removed = False
+    for i, line in enumerate(lines):
+        if i in taken:
+            removed = True
             continue
+        # Only the blank lines a removal brought together are joined.
+        if removed and not line.strip() and cleaned and not cleaned[-1].strip():
+            continue
+        removed = removed and not line.strip()
         cleaned.append(line)
-    return extracted, cleaned
+    return dict(taken.values()), cleaned
 
 
 class Plan:
@@ -216,8 +260,11 @@ class Plan:
         meta: "Optional[dict[str, Any]]" = None,
         extras: "Optional[list[Path]]" = None,
         folder_status: str = "",
+        lossy: bool = False,
     ):
         self.path = Path(path)
+        # The frontmatter holds more than this tool reads: it is never rewritten.
+        self.lossy = lossy
         self.lines = list(lines)
         self.name = name
         self.meta: "dict[str, Any]" = dict(meta or {})
@@ -243,7 +290,8 @@ class Plan:
         for k, v in legacy.items():
             if v and not meta.get(k):
                 meta[k] = v
-        if not folder_status and not meta.get("status") and default_status:
+        says_status = any(key == "status" for _, key, _, _ in _head_fields(body_lines))
+        if not folder_status and not meta.get("status") and default_status and not says_status:
             meta["status"] = default_status
         # The title is the `# ` heading; frontmatter holds one only for a plan that has no heading.
         if any(line.startswith("# ") for line in cleaned_lines):
@@ -259,7 +307,8 @@ class Plan:
                 if "reviews" in item.relative_to(path.parent).parts:
                     continue
                 extras.append(item)
-        return cls(path, body_lines, name, meta=meta, extras=extras, folder_status=folder_status)
+        return cls(path, body_lines, name, meta=meta, extras=extras, folder_status=folder_status,
+                   lossy=_loses_frontmatter(text))
 
     def render(self) -> str:
         meta = dict(self.meta)
@@ -275,6 +324,9 @@ class Plan:
         return render_frontmatter(meta, body, key_order=_PLAN_KEY_ORDER)
 
     def save(self) -> None:
+        if self.lossy:
+            raise _fail("%s: a frontmatter value runs over more than one line, which rewriting would lose; "
+                        "put it on one line in %s" % (self.name, self.path))
         _, self.lines = _split_legacy_head_fields(self.lines)
         write_text_lf(self.path, self.render())
 
@@ -289,23 +341,13 @@ class Plan:
             return str(self.meta["title"])
         return self.name
 
-    def _head_end(self) -> int:
-        for i, line in enumerate(self.lines):
-            if line.startswith("## "):
-                return i
-        return len(self.lines)
-
     def field(self, key: str) -> str:
         lk = key.lower()
         if lk in self.meta and self.meta[lk] not in (None, ""):
             return str(self.meta[lk])
         if key in self.meta and self.meta[key] not in (None, ""):
             return str(self.meta[key])
-        for line in self.lines[: self._head_end()]:
-            match = _FIELD_RE.match(line)
-            if match and match.group(1).lower() == lk:
-                return match.group(2).strip()
-        return ""
+        return next((value for _, name, value, _ in _head_fields(self.lines) if name == lk), "")
 
     def set_field(self, key: str, value: Optional[str]) -> None:
         lk = key.lower()
@@ -314,12 +356,9 @@ class Plan:
             self.meta.pop(key, None)
         else:
             self.meta[lk] = value
-        # Remove any legacy line in body
-        end = self._head_end()
-        self.lines[:end] = [
-            ln for ln in self.lines[:end]
-            if not (_FIELD_RE.match(ln) and _FIELD_RE.match(ln).group(1).lower() == lk)
-        ]
+        # Remove a legacy line in the body; one that says more than a value stays.
+        drop = {i for i, name, _, whole in _head_fields(self.lines) if whole and name == lk}
+        self.lines = [line for i, line in enumerate(self.lines) if i not in drop]
 
     @property
     def status(self) -> str:
@@ -332,7 +371,7 @@ class Plan:
                     return "on-hold"
             return self.folder_status
         raw = self.field("status")
-        return raw.split()[0].lower() if raw else ""
+        return (_status_word(raw) or raw.split()[0].lower()) if raw else ""
 
     def head_text(self) -> str:
         """Frontmatter + title summary for `show --section head` and `next`."""
@@ -688,6 +727,8 @@ class Plan:
 
     def problems(self) -> "list[str]":
         found: "list[str]" = []
+        if self.lossy:
+            found.append("a frontmatter value runs over more than one line")
         if not any(line.startswith("# ") for line in self.lines) and not self.meta.get("title"):
             found.append("no `# <title>` line or `title` frontmatter")
         if self.status not in STATUSES:
@@ -1116,9 +1157,17 @@ class PlansStore:
         moved: "list[str]" = []
         updated: "list[str]" = []
         removed_index = False
+        skipped: "list[str]" = []
         top_plans = [p for p in self.all() if "/" not in p.name]
         for plan in top_plans:
-            st = plan.status if plan.status in STATUS_DIRS else "draft"
+            if plan.lossy:
+                skipped.append("%s: a frontmatter value runs over more than one line" % plan.name)
+                continue
+            if plan.status and plan.status not in STATUS_DIRS:
+                skipped.append("%s: its status is not one of %s: %r"
+                               % (plan.name, ", ".join(STATUSES), plan.field("status")))
+                continue
+            st = plan.status or "draft"
             sub_dir = plan.path.with_suffix("")
             if st == "done" and plan.path.parent.parent == self.root and not plan.is_complex:
                 # A closed plan already in its folder is a record of the past: only the layout may change.
@@ -1160,7 +1209,8 @@ class PlansStore:
             if not dry_run:
                 idx.unlink()
             removed_index = True
-        return {"moved": moved, "updated": updated, "removed_index": removed_index, "ignored": self._not_plans()}
+        return {"moved": moved, "updated": updated, "skipped": skipped, "removed_index": removed_index,
+                "ignored": self._not_plans()}
 
     def _not_plans(self) -> "list[str]":
         """The files at the plans root that are not plans, for `migrate` to name."""

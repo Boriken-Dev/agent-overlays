@@ -591,3 +591,65 @@ def test_dir_of_a_project_without_plans_yet_adds_under_its_agents_folder(tmp_pat
     out = run_cli(tmp_path, "add", "first", "--dir", str(project))
     assert out.returncode == 0, out.stderr
     assert (project / ".agents" / "plans" / "draft" / "first.md").is_file()
+
+
+BODY = ("## Progress\n\n- [ ] Phase 1: fix\n\n## Known Facts & Context\n\n- fact\n\n"
+        "## Phases\n\n### Phase 1: fix\n\n- Files: a.py\n- Guidance: g\n- Why: w\n- Done-when: d\n\n"
+        "```\ntwo blank lines follow\n\n\nand stay\n```\n\n## Verification\n\n- pytest -> ok\n\n## Reporting\n\n- h\n")
+DETAILED = ("Status: executing -- Phases 1 and 2 done, plus the engine plumbing\n"
+            "that the second phase needs.\n"
+            "Executor: opus for the protocol,\n"
+            "sonnet for the rest\n")
+ON_HOLD = ("Status: **ON HOLD 2026-07-31, by the user.** Research is DONE -- four\n"
+           "crates compared.\n")
+
+
+def write_plan(path, head, *, frontmatter=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes((frontmatter + "# Title\n\n" + head + "\n" + BODY).encode("utf-8"))
+
+
+def test_migrate_keeps_a_detailed_status_and_a_wrapped_executor(store):
+    write_plan(store.root / "engine.md", DETAILED)
+    write_plan(store.root / "parked.md", ON_HOLD)
+    write_plan(store.root / "unsure.md", "Status: **Parked** until the other change lands\n")
+    unsure = (store.root / "unsure.md").read_bytes()
+    res = store.migrate()
+
+    engine = (store.root / "executing" / "engine.md").read_text(encoding="utf-8")
+    assert DETAILED in engine
+    assert "two blank lines follow\n\n\nand stay" in engine
+    assert ON_HOLD in (store.root / "on-hold" / "parked.md").read_text(encoding="utf-8")
+    assert store.require("engine").status == "executing"
+    assert store.require("parked").status == "on-hold"
+    # A status that is not one of the words is reported and the file left where and as it is.
+    assert (store.root / "unsure.md").read_bytes() == unsure
+    assert [line.split(":")[0] for line in res["skipped"]] == ["unsure"]
+
+
+def test_set_edit_and_status_leave_wrapped_head_lines_in_the_body(store):
+    write_plan(store.root / "executing" / "engine.md", DETAILED)
+    store.set_attrs("engine", {"priority": "high"})
+    store.edit_body("engine", section="facts", append="- more")
+    store.note_phase("engine", "1", "seen")
+    text = store.require("engine").path.read_text(encoding="utf-8")
+    assert DETAILED in text and "two blank lines follow\n\n\nand stay" in text
+    store.set_status("engine", "ready")
+    text = store.require("engine").path.read_text(encoding="utf-8")
+    assert DETAILED in text
+    assert store.require("engine").status == "ready"
+
+
+def test_a_frontmatter_the_tool_cannot_keep_is_refused_and_left_alone(store):
+    fm = ("---\nstatus: **Recheck trigger, not a date:** the pull request merges,\n\n"
+          "  and the release that carries it is out.\nexecutor: code\n---\n\n")
+    path = store.root / "ready" / "rdp.md"
+    write_plan(path, "", frontmatter=fm)
+    before = path.read_bytes()
+    with pytest.raises(SystemExit, match="more than one line"):
+        store.set_attrs("rdp", {"priority": "high"})
+    with pytest.raises(SystemExit, match="more than one line"):
+        store.set_status("rdp", "executing")
+    res = store.migrate()
+    assert path.read_bytes() == before
+    assert [line.split(":")[0] for line in res["skipped"]] == ["rdp"]
