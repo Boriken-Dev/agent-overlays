@@ -343,7 +343,8 @@ def imports(tool, kind, tool_input):
 
 def test_a_tool_it_does_not_judge_returns_at_once():
     modules, out = imports("Read", "read", {"file_path": "C:/w/pkill.txt"})
-    assert out == b"" and not modules & {"json", "posixpath", "shlex"}
+    # os.path is posixpath on POSIX and is loaded at start-up; json and shlex come only with the parser.
+    assert out == b"" and not modules & {"json", "shlex"}
     modules, out = imports("Bash", "execute", {"command": "pkill x"})
     assert "json" in modules and json.loads(out)["decision"] == "deny"
 
