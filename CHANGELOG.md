@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- engineering: a `pre-tool` hook (`hooks/guard.py`) refuses, naming the safe form: Python reading its script from standard input, kills by process name or pid file, stopping or compacting WSL, pattern deletes at the top of a shared scratch folder, a `cd` inside a compound command, `rm` on a path built from a variable, `-c` code in double quotes holding a backtick or `$(`, a `Start-Process` that leaves a console window, shell wait loops, `ssh` without `BatchMode=yes`, and an `Agent` call with no `model`.
 - rust: an address in text (a connection string, a file's or folder's URI) is read by `guamo`, in the dependency standard.
 - python: shared test and CI files under `repo/` (`tests/hermetic.py`, the mutation runner, `tools/floor_constraints.py`) and the `pyshared` skill, which adopts them in a repository and checks that its copies are equal.
 - engineering: `workspace-review`, a review of several related repositories together: `repo-review` for each, then who owns what, what is written twice, where pins and standards drift and what is missing.
