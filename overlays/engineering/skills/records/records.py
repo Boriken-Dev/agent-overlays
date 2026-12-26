@@ -7,8 +7,10 @@ after the frontmatter. No ``INDEX.md`` is used.
 
 from __future__ import annotations
 
+import datetime
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -45,7 +47,13 @@ def _load_sibling(mod_name: str, filename: str):
 _ScopeBase = _load_sibling("_engineering_scope", "_scope.py").StandaloneScopeArgs  # type: ignore[misc, assignment]
 
 
+if str(_resolve_lib_dir()) not in sys.path:
+    sys.path.insert(0, str(_resolve_lib_dir()))
+
+
 _rec = _load_sibling("_engineering_records", "_records.py")
+_closing = _load_sibling("_closing", "_closing.py")
+CloseArgs = _load_sibling("_close_args", "_close_args.py").CloseArgs
 FolderStore = _rec.FolderStore
 coerce_attr_value = _rec.coerce_attr_value
 fail = _rec.fail
@@ -63,6 +71,22 @@ def _out(text: str) -> None:
         sys.stdout.write(text.encode(encoding, "replace").decode(encoding))
 
 
+_STATUS_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def _status_word(raw: str) -> str:
+    word = raw.strip().lower()
+    if not _STATUS_RE.match(word):
+        raise fail("a status is one word (letters, digits, `-`, `_`), not %r" % (raw,))
+    return word
+
+
+def _refuse_closing(folder: Path, status: Any) -> None:
+    """`add` and `set` never close a record: `mv` does, with evidence."""
+    if folder.name != "decisions" and _status_word(str(status)) in _closing.CLOSING:
+        raise fail("%r closes a record: use `records mv` with --commit, --owner or --moved-to" % str(status))
+
+
 def _parse_kv(pairs: "list[str]") -> "dict[str, Any]":
     out: "dict[str, Any]" = {}
     for pair in pairs:
@@ -74,6 +98,10 @@ def _parse_kv(pairs: "list[str]") -> "dict[str, Any]":
             raise fail("empty key in %r" % (pair,))
         out[key] = coerce_attr_value(raw)
     return out
+
+
+def _plans() -> Any:
+    return _load_sibling("_engineering_plans", "_plans.py")
 
 
 class Records(LoggingArgs, Cli):
@@ -231,6 +259,9 @@ class Records(LoggingArgs, Cli):
 
         def __call__(self) -> int:
             meta = _parse_kv(list(self.attr))
+            for status in (self.status, meta.get("status")):
+                if status:
+                    _refuse_closing(Path(self.folder), status)
             text = self.body
             if self.body_file is not None:
                 text = Path(self.body_file).expanduser().read_text(encoding="utf-8-sig")
@@ -265,6 +296,8 @@ class Records(LoggingArgs, Cli):
             updates = _parse_kv(list(self.attrs))
             if not updates and not self.unset:
                 raise fail("pass --attr KEY=VALUE or --unset KEY")
+            if updates.get("status"):
+                _refuse_closing(Path(self.folder), updates["status"])
             rec = self.store().set_attrs(self.name, updates, unset=list(self.unset))
             _out("%s\n" % rec.path)
             return 0
@@ -318,8 +351,10 @@ class Records(LoggingArgs, Cli):
             _out("%s\n" % rec.path)
             return 0
 
-    class Mv(_Base):
-        """Move a record to a new status/folder and update its frontmatter status."""
+    class Mv(CloseArgs, _Base):
+        """Move a record to a new status/folder and update its frontmatter status.
+
+        A closing status (done, processed, ...) needs --commit, --owner with --date, or --moved-to."""
 
         _parsername_ = "mv"
 
@@ -331,10 +366,50 @@ class Records(LoggingArgs, Cli):
         "Target status."
         ("status",)
 
+        message: str = ""
+        "What was done, for a closing status."
+        ("--message", "-m")
+
+        force: bool = False
+        "Close a plan with unchecked phases; needs --owner."
+        ("--force",)
+
         def __call__(self) -> int:
-            rec = self.store().move(self.name, self.status)
+            store = self.store()
+            status = _status_word(self.status)
+            kind = Path(self.folder).name
+            if kind == "decisions" or status not in _closing.CLOSING:
+                if self.force or self.evidence().given():
+                    raise fail("--force and the evidence options go with a closing status")
+                rec = store.move(self.name, status)
+            else:
+                local = self.folder_store()
+                if kind == "plans" and isinstance(store, FolderStore) and status in ("done", "completed"):
+                    rec = _plans().PlansStore(local.root).set_status(
+                        self.name, "done", note=self.message, force=self.force, evidence=self.evidence())
+                else:
+                    rec = self._close(store, local, "processed" if kind == "findings" and status in
+                                      ("done", "completed") else status)
             _out("%s -> %s\n" % (rec.name, rec.path))
             return 0
+
+        def _close(self, store: Any, local: Any, status: str) -> Any:
+            if self.force and not self.owner.strip():
+                raise fail("--force needs --owner")
+            rec = store.require(self.name)
+            review = "records mv %s %s review" % (self.folder, rec.name)
+            fields, summary = _closing.check_close(
+                self.evidence(), name=rec.name, text="%s\n%s" % (rec.description, rec.body),
+                records_root=local.root, review=review,
+                self_path=rec.path if isinstance(store, FolderStore) else None)
+            name = rec.name
+            store.move(name, status)
+            today = _rec.today_iso()
+            stamp = {"processed": today} if status == "processed" else {"closed": today}
+            store.set_attrs(name, dict(fields, **stamp))
+            note = self.message.strip()
+            text = "## Resolution (%s)\n\n%s%s" % (today, note + "\n\n" if note else "", summary)
+            return store.edit_body(name, append=text)
 
     class Rm(_Base):
         """Remove a record file (or complex record directory with --force)."""
@@ -370,7 +445,56 @@ class Records(LoggingArgs, Cli):
             _out(json.dumps(prov.capabilities(), indent=2) + "\n")
             return 0
 
-    _subcommands_ = [Query, Show, Add, Set, Edit, Mv, Rm, Providers]
+    class Audit(Cmd):
+        """Report closed records without real evidence, work left uncommitted and decisions without the owner's word.
+
+        Read-only (but for --fetch); exit 1 when anything is found. A path with no record folders prints NO RECORDS
+        and, with --strict, also exits 1."""
+
+        _parsername_ = "audit"
+
+        repos: "list[str]" = []
+        "Project directories to audit (default: the current one)."
+        ("repos",)
+
+        since: str = ""
+        "Look at records closed on or after this day, YYYY-MM-DD."
+        ("--since",)
+
+        fetch: bool = False
+        "`git fetch origin` in each repository first."
+        ("--fetch",)
+
+        store: "list[str]" = []
+        "REPO=DIR: the records of REPO are in DIR, a project or a store (repeatable)."
+        ("--store",)
+
+        strict: bool = False
+        "Exit 1 when a path has no records to check."
+        ("--strict",)
+
+        def __call__(self) -> int:
+            try:
+                since = datetime.date.fromisoformat(self.since)
+            except ValueError:
+                raise fail("pass --since YYYY-MM-DD") from None
+            audit = _load_sibling("_audit", "_audit.py")
+            stores = {}
+            for pair in self.store:
+                if "=" not in pair:
+                    raise fail("--store takes REPO=DIR, not %r" % pair)
+                repo, target = pair.split("=", 1)
+                stores[Path(repo)] = Path(target)
+            problems = audit.audit([Path(r) for r in self.repos or ["."]], since, fetch=self.fetch, stores=stores)
+            for problem in problems:
+                _out(problem.line() + "\n")
+            unchecked = sum(1 for p in problems if p.kind == "no-records")
+            found = len(problems) - unchecked
+            if found or not unchecked:
+                _out("%d problem(s)\n" % found)
+            return 1 if found or (self.strict and unchecked) else 0
+
+    _subcommands_ = [Query, Show, Add, Set, Edit, Mv, Rm, Providers, Audit]
 
 
 if __name__ == "__main__":

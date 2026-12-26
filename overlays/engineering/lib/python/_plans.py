@@ -25,6 +25,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Optional
 
+import _closing
 from _records import (
     Record,
     coerce_attr_value,
@@ -784,6 +785,8 @@ class PlansStore:
         status = status.strip().lower()
         if status not in STATUSES:
             raise _fail("status must be one of: %s" % ", ".join(STATUSES))
+        if status == "done":
+            raise _fail("a plan is not created done: add it open, then close it with `plans status <name> done`")
         parts = [slugify(p) for p in name.replace("\\", "/").split("/") if p.strip()]
         if not parts or not all(parts) or len(parts) > 2:
             raise _fail("a plan name is `<name>` or `<parent>/<sub>`, in snake_case")
@@ -932,28 +935,50 @@ class PlansStore:
         plan.save()
         return plan, it
 
-    def set_status(self, name: str, status: str, *, note: str = "", force: bool = False) -> Plan:
+    def set_status(
+        self,
+        name: str,
+        status: str,
+        *,
+        note: str = "",
+        force: bool = False,
+        evidence: "Optional[_closing.Evidence]" = None,
+    ) -> Plan:
         status = status.strip().lower()
         if status not in STATUSES:
             raise _fail("status must be one of: %s" % ", ".join(STATUSES))
         plan = self.require(name)
         note = " ".join(note.split())
+        if status != "done" and (force or (evidence is not None and evidence.given())):
+            raise _fail("--force and the evidence options go with `done`")
         if status == "done":
+            owner = bool(evidence and evidence.owner.strip())
+            if force and not owner:
+                raise _fail("--force needs --owner \"<their words>\" --date YYYY-MM-DD")
             open_items = [it for it in plan.items() if it.box != "x"]
-            if open_items and not force:
+            if open_items and not owner:
                 raise _fail(
-                    "%s is not finished: %s. Check them, or pass --force to close it anyway"
+                    "%s is not finished: %s. Check them, or close it on the owner's word (--owner, --date)"
                     % (plan.name, ", ".join("Phase %s [%s]" % (it.id, it.state) for it in open_items)))
+            text = "\n".join([plan.title] + plan.lines
+                             + [p.read_text(encoding="utf-8-sig", errors="replace") for p in plan.extras])
+            fields, summary = _closing.check_close(
+                evidence, name=plan.name, text=text, records_root=self.root, self_path=plan.path,
+                review="plans status %s review" % plan.name)
             if not note:
                 raise _fail("closing a plan needs -m: what was done and the evidence")
+            for key in _closing.FIELDS:
+                plan.meta.pop(key, None)
+            plan.meta.update(fields)
             plan.set_field("closed", _today())
-            plan.set_field("outcome", note)
+            plan.set_field("outcome", "%s (%s)" % (note, _closing.summary_line(fields)))
+            plan.lines += ["", "## Resolution (%s)" % _today(), "", note, ""] + summary.splitlines()
         elif status == "on-hold":
             if not note:
                 raise _fail("parking a plan needs -m: why, and what would restart it")
             plan.set_field("held", "%s %s" % (_today(), note))
         else:
-            for key in ("closed", "outcome", "held"):
+            for key in ("closed", "outcome", "held") + _closing.FIELDS:
                 plan.set_field(key, None)
         plan.set_field("status", None)
         plan.meta["updated"] = _today()

@@ -51,11 +51,16 @@ def _load_sibling(mod_name: str, filename: str):
     return module
 
 
+if str(_resolve_lib_dir()) not in sys.path:
+    sys.path.insert(0, str(_resolve_lib_dir()))
+
+
 _ScopeBase = _load_sibling("_engineering_scope", "_scope.py").StandaloneScopeArgs  # type: ignore[misc, assignment]
 
 
 _rec = _load_sibling("_records", "_records.py")
 _plans = _load_sibling("_engineering_plans", "_plans.py")
+CloseArgs = _load_sibling("_close_args", "_close_args.py").CloseArgs
 
 PlansStore = _plans.PlansStore
 PLANS_DIRNAME = _plans.PLANS_DIRNAME
@@ -354,7 +359,7 @@ class Plans(LoggingArgs, Cli):
                 _out(self._nothing_open(plan, blocked) + "\n")
             elif current is None:
                 _out("Every phase is checked. Close the plan: "
-                     "plans status %s done -m \"<evidence>\"\n" % plan.name)
+                     "plans status %s done -m \"<evidence>\" --commit <sha>\n" % plan.name)
             else:
                 _out(plan.phase_text(current.id))
             return 0
@@ -610,8 +615,10 @@ class Plans(LoggingArgs, Cli):
             _out("%s: Phase %s is now Phases %s\n" % (plan.name, self.phase, ", ".join(ids)))
             return 0
 
-    class Status(_Named):
-        """Show a plan's status, or set it and move the plan into `plans/<status>/`."""
+    class Status(CloseArgs, _Named):
+        """Show a plan's status, or set it and move the plan into `plans/<status>/`.
+
+        `done` needs --commit, --owner with --date, or --moved-to."""
 
         _parsername_ = "status"
 
@@ -624,7 +631,7 @@ class Plans(LoggingArgs, Cli):
         ("--message", "-m")
 
         force: bool = False
-        "Close a plan that still has unchecked phases."
+        "Close a plan with unchecked phases; needs --owner."
         ("--force",)
 
         def __call__(self) -> int:
@@ -632,7 +639,8 @@ class Plans(LoggingArgs, Cli):
             if not self.value:
                 _out(store.require(self.name).summary() + "\n")
                 return 0
-            plan = store.set_status(self.name, self.value, note=self.message, force=self.force)
+            plan = store.set_status(self.name, self.value, note=self.message, force=self.force,
+                                    evidence=self.evidence())
             _out("%s: %s -> %s\n" % (plan.name, plan.status, plan.path))
             return 0
 

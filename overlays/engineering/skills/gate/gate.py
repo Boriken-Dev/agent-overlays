@@ -11,7 +11,8 @@ machine-wide gate lock (waiting for it), then runs each step of `[gate] steps` t
 under `build-slot` when the step says `slot = true`, and prints `PASS name`, `FAIL name` or `SKIP name`. A step with
 `when` globs runs only when a changed path (against REMOTE/MAIN) matches one. The files in `[gate] restore` are
 checked out again afterwards. Every step's full log and verdict go to `--out` (default: a `gate_NAME` directory
-under the temporary directory). Exit 1 when a step failed.
+under the temporary directory). Exit 1 when a step failed. A records audit of the last 7 days follows the steps and
+only warns (`WARN audit`).
 
 A cargo step with `affected = true` runs only the workspace packages the changes reach (`-p` for each, in place of
 `--workspace`), and is `SKIP` when none is; `--full` ignores that. `affected` prints the same choice and its reasons.

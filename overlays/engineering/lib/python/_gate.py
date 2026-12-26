@@ -10,6 +10,7 @@ Standard library only.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import io
 import math
 import os
@@ -406,6 +407,27 @@ def step_list(config: at.Config, key: str, only: list[str]) -> list[dict[str, An
     return steps
 
 
+#: How far back the audit at the end of `gate run` looks.
+AUDIT_DAYS = 7
+
+
+def audit_step(worktree: Path, out: Path, say: Callable[[str], None]) -> None:
+    """Run the records audit on the worktree's project and say `WARN audit` when it finds something; never fails."""
+    try:
+        import _audit
+
+        common = git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
+        project = Path(common).parent if common and Path(common).name == ".git" else worktree
+        since = datetime.date.today() - datetime.timedelta(days=AUDIT_DAYS)
+        problems = _audit.audit([project], since)
+        if problems:
+            log = out / "audit.verdict"
+            log.write_text("".join(p.line() + "\n" for p in problems), encoding="utf-8", newline="\n")
+            say(f"WARN audit: {len(problems)} problem(s), see {log}")
+    except Exception as error:  # a report must not fail the gate
+        say(f"WARN audit: could not run: {error}")
+
+
 def run_gate(worktree: Path, *, only: list[str] | None = None, out: Path | None = None, fail_fast: bool = False,
              lock: _slots.GateLock | None = None, lock_every: float = _slots.DEFAULT_LOCK_EVERY,
              slot_options: dict[str, Any] | None = None, say: Callable[[str], None] = print,
@@ -447,6 +469,8 @@ def run_gate(worktree: Path, *, only: list[str] | None = None, out: Path | None 
                         break
             if not ok and fail_fast:
                 break
+        if not only and not plan_only:
+            audit_step(worktree, out, say)
     finally:
         if not plan_only:
             for name in config.get("gate", "restore", []):
