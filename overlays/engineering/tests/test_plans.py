@@ -25,6 +25,7 @@ sys.modules[_spec.name] = plans
 _spec.loader.exec_module(plans)
 
 PHASES = ["parse the header", "encode the options", "wire the relay"]
+OWNER = plans._closing.Evidence(owner="close it", date="2026-01-02")
 
 
 @pytest.fixture
@@ -154,7 +155,7 @@ def test_done_needs_every_phase_checked_and_evidence(store, plan):
         loaded.mark(phase, "x", "ok")
     store.save(loaded)
     with pytest.raises(SystemExit, match="needs -m"):
-        store.set_status("relay_support", "done")
+        store.set_status("relay_support", "done", evidence=OWNER)
 
 
 def test_done_moves_the_plan_and_its_sub_plans_to_completed(store, plan):
@@ -163,11 +164,11 @@ def test_done_moves_the_plan_and_its_sub_plans_to_completed(store, plan):
     for phase in ("1", "2", "3"):
         loaded.mark(phase, "x", "ok")
     store.save(loaded)
-    closed = store.set_status("relay_support", "done", note="suite green on both platforms")
+    closed = store.set_status("relay_support", "done", note="suite green on both platforms", evidence=OWNER)
     assert closed.path == store.root / "completed" / "relay_support" / "README.md"
     assert not (store.root / "ready" / "relay_support").exists()
     assert (store.root / "completed" / "relay_support" / "option_82.md").is_file()
-    assert closed.field("outcome") == "suite green on both platforms"
+    assert closed.field("outcome") == 'suite green on both platforms (owner 2026-01-02: "close it")'
     assert closed.field("closed")
     assert [p.name for p in store.live()] == []
 
@@ -324,7 +325,8 @@ def test_the_command_line_drives_a_plan_from_draft_to_done(tmp_path):
     assert "### Phase 2: encode" in nxt.stdout and "### Phase 1" not in nxt.stdout
 
     run_cli(tmp_path, "check", "relay_support", "2", "--dir", d, "-m", "round trip holds")
-    closed = run_cli(tmp_path, "status", "relay_support", "done", "--dir", d, "-m", "suite green")
+    closed = run_cli(tmp_path, "status", "relay_support", "done", "--dir", d, "-m", "suite green",
+                     "--owner", "close it", "--date", "2026-01-02")
     assert closed.returncode == 0, closed.stderr
     assert (tmp_path / "plans" / "completed" / "relay_support.md").is_file()
     assert run_cli(tmp_path, "list", "--dir", d).stdout.strip() == ""
