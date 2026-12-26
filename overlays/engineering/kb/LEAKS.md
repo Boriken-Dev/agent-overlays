@@ -8,8 +8,8 @@ Text in a tracked file, or in a commit message, that points a reader at
 something they cannot open or that identifies what is private:
 
 - a path into the private notes directory;
-- a plan, by file name, by phase or by numbered label (`Plan <n>`,
-  `Decision <n>`); a finding; a decision, by id;
+- a plan, by name (with or without `.md`), by phase or by label (`Plan <n>`,
+  `Decision <n>`, `Design Q<n>`, "parent plan", "sub-plan"); a finding; a decision, by id;
 - a user name, a home-directory path, a private repository's name;
 - internal infrastructure: host names, private address ranges, test accounts,
   credentials, management endpoints;

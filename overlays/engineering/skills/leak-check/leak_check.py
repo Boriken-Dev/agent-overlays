@@ -12,8 +12,9 @@ What it looks for
 * a path into the private notes directory, either slash;
 * ``Phase N`` phrasing: a plan's own structure narrated into shipped text;
 * a decision-log id, bare (``D<nn>``) or as a wiki link;
-* a plan label: ``Plan`` or ``Decision`` followed by a number;
-* the basename of every plan under the nearest private ``plans/`` directory at
+* a plan label: ``Plan`` or ``Decision`` followed by a number, ``Design Q``
+  and a number, "parent plan" or "sub-plan";
+* the name of every plan (without ``.md`` when it holds a ``_`` or ``-``) under the nearest private ``plans/`` directory at
   or above the repository, subdirectories included. A distinctive basename is
   a hit; a single generic word is a warning, since a public document may
   legitimately carry that name;
@@ -218,7 +219,7 @@ PHASE_RE = re.compile(r"\bPhase [0-9]")
 DECISION_RE = re.compile(r"\[\[D[0-9]{2}\]\]|(?<![0-9A-Za-z_])D[0-9]{2}\b")
 # Capitalised and followed by a number: a private plan or decision label. Short
 # fix codes are not matched, since they read the same as register names.
-PLAN_LABEL_RE = re.compile(r"\b(?:Plan|Decision) [0-9]+\b")
+PLAN_LABEL_RE = re.compile(r"\b(?:Plan|Decision) [0-9]+\b|\bDesign Q[0-9]+\b|\b[Pp]arent plan\b|\b[Ss]ub-plan\b")
 
 # Packaging manifests whose exclusion lists name `.agents` to keep it out.
 MANIFEST_NAMES = {"pyproject.toml", "Cargo.toml", "package.json"}
@@ -436,24 +437,26 @@ def find_plans_dir(start: Path) -> Path | None:
 
 
 def harvest_plan_names(plans_dir: Path) -> tuple[set[str], set[str]]:
-    """(distinctive, generic) plan basenames, from every subdirectory."""
+    """(distinctive, generic) plan names, from every subdirectory. A distinctive name with a `_` or `-` is kept
+    without `.md`, since text often cites a plan that way; any other only with it, being an ordinary word."""
     distinctive: set[str] = set()
     generic: set[str] = set()
     for path in plans_dir.rglob("*.md"):
         if path.stem.lower() in ("readme", "index"):
             continue
         target = distinctive if DISTINCTIVE_RE.search(path.stem) else generic
-        target.add(path.name)
+        target.add(path.stem if "_" in path.stem or "-" in path.stem else path.name)
     return distinctive, generic
 
 
 def alternation(names: set[str]) -> re.Pattern | None:
     """One regex for a basename set, longest first, so the report names the
-    longest plan that matched."""
+    longest plan that matched. A name matches as a whole token, with or without `.md`, and not as the stem of
+    another file (`name.py`)."""
     if not names:
         return None
     ordered = sorted(names, key=lambda n: (-len(n), n))
-    return re.compile("|".join(re.escape(n) for n in ordered))
+    return re.compile(r"(?<![\w-])(?:%s)(?:\.md)?(?![\w-]|\.(?!md\b)\w)" % "|".join(re.escape(n) for n in ordered))
 
 
 def _git(args: list[str], **kw) -> subprocess.CompletedProcess:

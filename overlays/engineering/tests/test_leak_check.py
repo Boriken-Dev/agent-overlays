@@ -129,7 +129,7 @@ class PlanHarvest(Base):
         write(self.root / NOTES / "plans/on-hold/av1_encode.md", "x\n")
         distinctive, generic = leak_check.harvest_plan_names(
             self.root / NOTES / "plans")
-        self.assertEqual(distinctive, {"rdp_backend.md", "av1_encode.md"})
+        self.assertEqual(distinctive, {"rdp_backend", "av1_encode"})
         self.assertEqual(generic, set())
 
     def test_a_generic_basename_warns_and_a_distinctive_one_fails(self) -> None:
@@ -1047,6 +1047,25 @@ class ExemptionsElsewhere(Base):
         other = self.repo(("src/lib.rs", "// %s\n" % PHASE), name="other")
         code, out = self.scan(other)
         self.assertEqual(code, leak_check.EXIT_HITS, out)
+
+
+class BarePlanNames(Base):
+    def test_a_plan_cited_without_its_suffix_is_a_hit(self) -> None:
+        write(self.root / NOTES / "plans/completed/interpolation_engine.md", "x\n")
+        crate = self.repo(("src/a.py", "# see `interpolation_engine`, or x/interpolation_engine\n"),
+                          ("src/b.py", "import interpolation_engine.py_like, my_interpolation_engine_v2\n"))
+        code, out = run(str(crate))
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertIn("src/a.py:1: plan basename 'interpolation_engine'", out)
+        self.assertNotIn("src/b.py", out)
+
+    def test_private_process_phrases_are_hits(self) -> None:
+        crate = self.repo(("a.py", "# %s Q4\n" % "Design"), ("b.py", "# as the %s plan says\n" % "parent"),
+                          ("c.py", "# left to a %s\n" % ("sub-" + "plan")))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        for name in ("a.py", "b.py", "c.py"):
+            self.assertIn("%s:1: plan label" % name, out)
 
 
 class Gate(Base):
