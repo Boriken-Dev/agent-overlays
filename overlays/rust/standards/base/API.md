@@ -118,7 +118,8 @@ name a module for what it owns.
   `config_with_verifier`, `config_without_client_auth` and
   `config_without_client_auth_with` are one builder written five times:
   each new setting doubles them, and no name says what the others leave
-  out. (**house**)
+  out. A method taking a closure is not such a family: `foo_with(f)`, or a
+  scope that runs the caller's work (`with_addresses(.., work)`). (**house**)
 - **A choice the names would encode is a value**: an enum the builder takes
   (`ClientAuth::{None, Optional(Trust), Required(Trust), Verifier(..)}`), as
   an argument of `builder` when no default suits every caller, so no default
@@ -139,6 +140,14 @@ name a module for what it owns.
   keeps each old name for one release as a `#[deprecated(note = "use
   X::builder")]` one-line wrapper over the builder, removed in the next
   release that breaks the API; an unreleased one renames outright.
+- **A builder's shape** (**house**):
+  - `XBuilder::new(required..)` where the built type is a dependency's, which
+    takes no `builder` of ours;
+  - no builder for configuration that is pure data: the settings type itself;
+  - a choice is a `#[non_exhaustive]` enum, passed as a required argument;
+  - a setter called twice keeps the last value;
+  - a released text form decodes its old keys for one release;
+  - `#[deprecated]` names a real `since` or none, never a placeholder.
 - **A constructor performs no I/O.** Opening, connecting and loading are
   named actions (`open`, `connect`, `load`), each documented with what it
   touches.
