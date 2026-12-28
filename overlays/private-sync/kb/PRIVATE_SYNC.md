@@ -53,6 +53,27 @@ In the directory layout, for each checked-out project, `<project>/.agents` is a
 `~/code/app` and a cloud checkout at `/home/user/app` both resolve to
 `projects/app`. Override with `--name` when two different repos share a basename.
 
+### Linked git worktrees of a project
+
+In a worktree made with `git worktree add`, `link` (and so the `session-start` hook) makes `.agents`
+a link to the **main checkout's** `.agents`, so an agent there reads and writes the project's own
+notes, and `sync` from there syncs the project's branch. It never makes a store for the worktree by
+itself. The worktree is left as it is when its `.agents` holds anything, is a checkout on a branch of
+its own or links elsewhere, and when the main checkout has no `.agents`. `link --name <name>` (or
+`--store-repo` / `--store-branch`) gives the worktree a store of its own; when it was linked to the
+main checkout's, add `--force`: only the link is removed.
+
+The link is a symlink; where Windows refuses one it is a junction. Neither lets a clean-up reach the
+notes in the main checkout:
+
+| | symlink | junction (Windows) |
+| --- | --- | --- |
+| `git worktree remove`, `--force` too | link removed, notes kept | notes kept; git exits 0 but leaves the folder with the junction in it |
+| `git clean -ffdx` in the worktree | link removed, notes kept | link removed, notes kept |
+| `rm -rf`, `Remove-Item -Recurse`, `shutil.rmtree` | link removed, notes kept | link removed, notes kept |
+
+Delete a folder left behind by a junction with any command of the last row.
+
 ### Two ways to keep the overlays
 
 - **Track the copies.** `overlays/` is committed like everything else. A clone,

@@ -76,7 +76,11 @@ class PrivateSync(LoggingArgs, Cli):
         repository instead (the project's own, or a team's), and the choice is
         recorded. Otherwise it symlinks `<project>/.agents` to its store directory
         (`--copy` mirrors it as a real dir instead, for Windows or no-symlink
-        environments). An existing real `.agents/` is adopted on the first link."""
+        environments). An existing real `.agents/` is adopted on the first link.
+
+        In a linked git worktree of a project (`git worktree add`), `.agents` becomes
+        a link to the main checkout's `.agents` instead; `--name` gives the worktree
+        a store of its own."""
 
         _parsername_ = "link"
 

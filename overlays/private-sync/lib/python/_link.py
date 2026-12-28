@@ -183,9 +183,37 @@ def _seed_store(store: Path, dry_run: bool) -> None:
         keep.write_text("", encoding="utf-8")
 
 
+def _is_link(path) -> bool:
+    """True for a symlink, and for a Windows junction (which ``os.path.islink`` does not count)."""
+    if os.path.islink(str(path)):
+        return True
+    try:
+        return getattr(os.lstat(str(path)), "st_reparse_tag", 0) == 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+    except OSError:
+        return False
+
+
+def _make_link(store: Path, target: Path) -> bool:
+    """Make ``target`` a symlink to the directory ``store``, or a junction where Windows refuses a
+    symlink. False when neither can be made."""
+    try:
+        os.symlink(str(store), str(target), target_is_directory=True)
+        return True
+    except OSError:
+        if os.name != "nt":
+            return False
+    import _winapi
+
+    try:
+        _winapi.CreateJunction(str(store), str(target))
+        return True
+    except OSError:
+        return False
+
+
 def _is_link_to(target: Path, store: Path) -> bool:
-    """True if ``target`` is a symlink resolving to ``store``."""
-    if not os.path.islink(str(target)):
+    """True if ``target`` is a link resolving to ``store``."""
+    if not _is_link(target):
         return False
     try:
         return Path(os.path.realpath(str(target))) == store.resolve()
@@ -203,7 +231,7 @@ def _gitignore_excludes_agents(project_dir: Path) -> bool:
     gi = project_dir / ".gitignore"
     if not gi.exists():
         return False
-    symlinked = os.path.islink(str(project_dir / ".agents"))
+    symlinked = _is_link(project_dir / ".agents")
     for raw in gi.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -253,6 +281,76 @@ class _Log:
             self._logger.info(msg, *args)
 
 
+def _linked_worktree(project_dir: Path) -> "tuple[bool, Path | None]":
+    """Whether ``project_dir`` is in a linked git worktree (one ``git worktree add`` made), and the
+    same folder of the repository's main checkout, None when it has none (a bare repository)."""
+    res = _gitout(project_dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir",
+                  "--show-prefix")
+    lines = res.stdout.splitlines()
+    if res.returncode or len(lines) < 2 or Path(lines[0]).resolve() == Path(lines[1]).resolve():
+        return False, None
+    # The main checkout is always the first entry.
+    first = _gitout(project_dir, "worktree", "list", "--porcelain").stdout.replace("\r\n", "\n").split("\n\n")[0]
+    fields = first.splitlines()
+    if not fields or not fields[0].startswith("worktree ") or "bare" in fields:
+        return True, None
+    return True, Path(fields[0][len("worktree "):]) / (lines[2] if len(lines) > 2 else "")
+
+
+def _holds_nothing(folder: Path) -> bool:
+    """True when ``folder`` has no file and no link at any depth."""
+    return not any(files or any(_is_link(Path(root, name)) for name in dirs)
+                   for root, dirs, files in os.walk(str(folder)))
+
+
+def _link_to_main(project_dir: Path, main: "Path | None", *, dry_run: bool, log) -> None:
+    """Link a linked worktree's ``.agents`` to the main checkout's. One that holds something, or is a
+    checkout or a link already, is left as it is; so is a worktree whose main checkout has none."""
+    target = project_dir / ".agents"
+    store = main / ".agents" if main is not None else None
+    if store is not None and _is_link_to(target, store):
+        log("linked (already): %s/.agents -> %s", project_dir.name, store)
+        _warn_gitignore(project_dir, log)
+        return
+    if _is_link(target) or target.exists() and not (target.is_dir() and _holds_nothing(target)):
+        log("skip: %s is a linked git worktree with an .agents of its own; leaving it as it is", project_dir.name)
+        return
+    if store is None or not store.is_dir():
+        log("skip: %s is a linked git worktree and its main checkout has no .agents to link to; link that "
+            "one first, or give this worktree a store of its own with --name", project_dir.name)
+        return
+    if not dry_run:
+        if target.exists():
+            for root, _dirs, _files in os.walk(str(target), topdown=False):
+                os.rmdir(root)
+        if not _make_link(store, target):
+            log("WARN: %s/.agents could not be linked to %s", project_dir.name, store)
+            return
+    log("linked: %s/.agents -> %s (the main checkout's)", project_dir.name, store)
+    _warn_gitignore(project_dir, log)
+
+
+def _is_main_store(project_dir: Path, store: Path) -> bool:
+    """True when ``store`` is the ``.agents`` of the main checkout that ``project_dir`` is a linked
+    worktree of."""
+    main = _linked_worktree(project_dir)[1]
+    return main is not None and Path(os.path.realpath(str(main / ".agents"))) == store
+
+
+def _unlink_store(project_dir: Path, log) -> "Path | None":
+    """Remove the link ``<project>/.agents`` and return the store whose files move to the new one.
+    None when they are not this project's to move: the main checkout's, or another checkout's."""
+    target = project_dir / ".agents"
+    store = Path(os.path.realpath(str(target)))
+    keep = (store / ".git").exists() or _is_main_store(project_dir, store)
+    os.rmdir(str(target)) if os.name == "nt" else os.unlink(str(target))
+    if keep:
+        log("removed the link %s/.agents; %s keeps its files", project_dir.name, store)
+        return None
+    log("replaced symlink %s/.agents (its store's files are carried over)", project_dir.name)
+    return store
+
+
 def link_project(
     project_dir,
     agents_dir,
@@ -287,15 +385,24 @@ def link_project(
     renames it into place, so a failure leaves both sides as they were, and a
     symlink that points nowhere is skipped with a warning.
     A ``.agents`` that is itself a git checkout is never adopted -- it is left
-    in place untouched (``--force`` backs it up and links the store instead)."""
+    in place untouched (``--force`` backs it up and links the store instead).
+
+    A linked git worktree of a project gets a link to the main checkout's ``.agents``
+    (see :func:`_link_to_main`) and never a store of its own, unless ``name``,
+    ``store_repo`` or ``store_branch`` asks for one."""
     log = _Log(logger)
     project_dir = Path(project_dir).expanduser().resolve()
     agents_dir = Path(agents_dir).expanduser().resolve()
     if not project_dir.is_dir():
         raise SystemExit("error: project path is not a directory: %s" % project_dir)
 
-    name = resolve_name(project_dir, name)
     explicit = store_repo is not None or store_branch is not None
+    if name is None and not explicit:
+        linked, main = _linked_worktree(project_dir)
+        if linked:
+            _link_to_main(project_dir, main, dry_run=dry_run, log=log)
+            return project_dir.name
+    name = resolve_name(project_dir, name)
     if explicit and copy:
         raise SystemExit("error: --copy mirrors a store directory; it cannot take "
                          "--store-repo or --store-branch")
@@ -310,7 +417,7 @@ def link_project(
                             dry_run=dry_run, log=log)
     store = project_store(agents_dir, name, store_dir)
     target = project_dir / ".agents"
-    target_is_link = os.path.islink(str(target))
+    target_is_link = _is_link(target)
 
     # Already correctly linked -> idempotent.
     if target_is_link and _is_link_to(target, store):
@@ -525,8 +632,9 @@ def branch_layout(agents_dir: Path, name: str, store_dir=None) -> bool:
 
 
 def _gitout(cwd: Path, *args: str) -> "subprocess.CompletedProcess[str]":
+    # git writes paths in UTF-8 whatever the console's code page is.
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True,
-                          text=True, check=False)
+                          encoding="utf-8", errors="replace", check=False)
 
 
 def _worktree_branch(target: Path, agents_dir: Path) -> "str | None":
@@ -584,14 +692,14 @@ def _link_branch(project_dir: Path, agents_dir: Path, name: str, *, force: bool,
         log("linked (already): %s/.agents is the %s branch", project_dir.name, name)
         _warn_gitignore(project_dir, log)
         return name
-    if have is not None or (target.is_dir() and not os.path.islink(str(target))
+    if have is not None or (target.is_dir() and not _is_link(target)
                             and (target / ".git").exists()):
         if not force:
             log("skip: %s/.agents is a checkout of %s; re-run with --force to back it "
                 "up and check out the %s branch", project_dir.name, have or "another repo", name)
             return name
 
-    if not os.path.islink(str(target)) and target.is_dir():
+    if not _is_link(target) and target.is_dir():
         n_tracked = _tracked_agents_files(project_dir)
         if n_tracked:
             raise SystemExit(
@@ -608,11 +716,8 @@ def _link_branch(project_dir: Path, agents_dir: Path, name: str, *, force: bool,
     # checkout is someone else's repository: it is backed up whole, .git and
     # all, and never adopted or deleted.
     carried = None
-    if os.path.islink(str(target)):
-        carried = Path(os.path.realpath(str(target)))
-        os.rmdir(str(target)) if os.name == "nt" else os.unlink(str(target))
-        log("replaced symlink %s/.agents (its store's files are carried over)",
-            project_dir.name)
+    if _is_link(target):
+        carried = _unlink_store(project_dir, log)
     elif target.exists() and (target / ".git").exists():
         backup = _next_backup(project_dir)
         shutil.move(str(target), str(backup))
@@ -755,7 +860,7 @@ def _link_clone(project_dir: Path, url: str, branch: str, *, force: bool,
     ``.agents`` is adopted onto it; a git checkout of anything else is backed
     up whole with ``--force``, never adopted."""
     target = project_dir / ".agents"
-    is_link = os.path.islink(str(target))
+    is_link = _is_link(target)
     if not is_link and target.is_dir() and (target / ".git").exists():
         head = _gitout(target, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
         origin = _origin_url(target)
@@ -778,9 +883,7 @@ def _link_clone(project_dir: Path, url: str, branch: str, *, force: bool,
 
     carried = None
     if is_link:
-        carried = Path(os.path.realpath(str(target)))
-        os.rmdir(str(target)) if os.name == "nt" else os.unlink(str(target))
-        log("replaced symlink %s/.agents (its store's files are carried over)", project_dir.name)
+        carried = _unlink_store(project_dir, log)
     elif target.exists() and (target / ".git").exists():
         backup = _next_backup(project_dir)
         shutil.move(str(target), str(backup))
@@ -1409,6 +1512,11 @@ def sync_agents(
     branch_target = None
     if project_dir is not None:
         project_dir = Path(project_dir).expanduser().resolve()
+        linked = False
+        if name is None:
+            linked, main_dir = _linked_worktree(project_dir)
+            if main_dir is not None and _is_link_to(project_dir / ".agents", main_dir / ".agents"):
+                project_dir, linked = main_dir, False  # its store is the main checkout's
         target = project_dir / ".agents"
         project_branch = (_worktree_branch(target, agents_dir)
                           or _store_branch_target(project_dir, agents_dir,
@@ -1417,8 +1525,10 @@ def sync_agents(
             # Branch layout: the project's .agents is its own worktree; it is
             # committed and pushed on its branch below, after any hook.
             branch_target = target
-        elif target.is_dir() and not os.path.islink(str(target)):
-            if (target / ".git").exists():
+        elif target.is_dir() and not _is_link(target):
+            if linked and not project_store(agents_dir, project_dir.name, store_dir).exists():
+                log("skip copy-back: %s is a linked git worktree without a store of its own", project_dir.name)
+            elif (target / ".git").exists():
                 # Same guard as link_project's adoption: a git checkout at
                 # <project>/.agents belongs to something else; copying it back
                 # would swallow it (and its .git) into the store.
