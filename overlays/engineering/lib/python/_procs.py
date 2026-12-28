@@ -255,6 +255,18 @@ def _windows_processes(wanted: Wanted) -> dict[int, Proc]:
 # -----------------------------------------------------------------------------------------------------------------
 
 
+def details(pid: int) -> tuple[str, str | None]:
+    """(command line, folder) of one process of this system; ("", None) for what cannot be read."""
+    try:
+        if os.name == "nt":
+            kernel, native = _windows_api()
+            return _command_line(kernel, native, pid), _folder(kernel, native, pid)
+        line = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        return line, os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return "", None
+
+
 def local_processes(wanted: Wanted = _every) -> dict[int, Proc]:
     """This system's processes."""
     if os.name == "nt":

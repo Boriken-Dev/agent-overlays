@@ -1,6 +1,7 @@
 """`build-slot` -- run a heavy build only while this machine has room for it.
 
     build-slot [--limit N] [--max-wait S] [--every S] [--settle S] -- CMD...
+    build-slot --status [--json]
 
 A heavy build is a running cargo, rustc, Flutter test or Dart build or test; `[build_slot] processes` in
 `~/.agents/agent-tools.local.toml` changes the names, and `wsl = [distro, ...]` counts them inside those WSL
@@ -33,10 +34,15 @@ The command's exit code is returned and only its output goes to stdout: this com
 Exit 1, running nothing, when there is no room within `--max-wait` (it prints what runs and what is short); 127, at once
 and without queueing, when the command cannot be found. The state files are the ones earlier `build_slot.py` scripts wrote, so old and new
 callers share one limit and one gate.
+
+`--status` runs nothing, takes no slot and no lock and answers in a second or two: the heavy builds running (pid,
+program, how long, folder where it can be read, the WSL ones too; an idle one is marked), who waits, in order and since
+when, and what a new build is short of now. `--json` gives the same as data.
 """
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -64,6 +70,50 @@ import _slots  # noqa: E402
 import agent_tools  # noqa: E402
 
 
+def _duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "?"
+    total = int(seconds)
+    days, hours, minutes = total // 86400, total // 3600 % 24, total // 60 % 60
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m {total % 60}s" if minutes else f"{total}s"
+
+
+def describe(found: dict) -> str:
+    """The text of `--status`."""
+    builds, idle = found["builds"], sum(b["idle"] for b in found["builds"])
+    lines = [f"heavy builds: {len(builds) - idle} counted, ceiling {found['ceiling']}"
+             + (f", {idle} idle" if idle else "")]
+    for build in builds:
+        lines.append("  %s %s  pid %d  %s  %s%s" % (
+            build["system"], build["name"], build["pid"], _duration(build["seconds"]),
+            build["folder"] or "(folder unknown)", "  idle, not counted" if build["idle"] else ""))
+        lines.append("      " + build["command"][:160])
+    waiting = found["waiting"]
+    lines.append(f"waiting: {len(waiting)}, in order" if waiting else "waiting: nobody")
+    for place, caller in enumerate(waiting, 1):
+        lines.append("  %d. pid %d  since %s (%s)%s  %s" % (
+            place, caller["pid"], caller["since"], _duration(caller["seconds"]),
+            "  first in line" if caller["front"] else "", caller["folder"] or "(folder unknown)"))
+        if caller["command"]:
+            lines.append("      " + caller["command"][:160])
+    short = found["short"]
+    lines.append("a new build is short of:" if short else "a new build is short of nothing")
+    lines += ["  " + entry["text"] for entry in short]
+    m = found["measures"]
+
+    def number(value: float | None, unit: str) -> str:
+        return "not measured" if value is None else f"{value:.1f}{unit}"
+
+    lines.append(f"memory {number(m['memory_gb'], ' GB')} available, {m['memory_needed_gb']:g} GB needed")
+    lines.append(f"CPU load {number(m['load'], '')}, limit {m['load_limit']:.1f} ({m['cores']} cores)")
+    lines.append(f"disk {number(m['disk_free_gb'], ' GB')} free, {m['disk_floor_gb']:g} GB floor ({m['disk']})")
+    return "\n".join(lines)
+
+
 class BuildSlot(LoggingArgs, Cmd):
     """Run a heavy build once a slot is free; return its exit code."""
 
@@ -89,6 +139,14 @@ class BuildSlot(LoggingArgs, Cmd):
     "Seconds the gate is held after a start, unless the new build shows sooner."
     ("--settle",)
 
+    status: bool = False
+    "Run nothing and take no slot: show the running builds, who waits and what a new build is short of."
+    ("--status",)
+
+    as_json: bool = False
+    "With --status, print it as JSON."
+    ("--json",)
+
     def __call__(self) -> int:
         cmd = list(self.command) or list(getattr(self, "_passthrough_", None) or [])
         if cmd and cmd[0] == "--":
@@ -99,6 +157,10 @@ class BuildSlot(LoggingArgs, Cmd):
             print(f"error: {error}", file=sys.stderr)
             return 2
         slot = _slots.Slot(_slots.SlotConfig.from_config(config))
+        if self.status:
+            found = slot.status(limit=self.limit or None)
+            print(json.dumps(found, indent=2) if self.as_json else describe(found))
+            return 0
         return slot.run(cmd, limit=self.limit or None, max_wait=self.max_wait, every=self.every,
                         settle=self.settle)
 

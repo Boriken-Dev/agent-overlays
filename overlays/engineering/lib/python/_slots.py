@@ -50,6 +50,8 @@ DEFAULT_LOCK_EVERY = 20
 IDLE_AFTER = 600.0
 IDLE_SAMPLE = 5.0
 IDLE_CPU = 0.02
+#: `--status` samples closer together, to answer in a second or two.
+STATUS_SAMPLE = 1.0
 #: A gate directory without a readable pid file is taken over after this many seconds.
 GATE_STALE_SECONDS = 30
 EXIT_NOT_STARTED = 127
@@ -477,18 +479,27 @@ class Slot:
         this caller has waited); memory, disk and the ceiling hold for as long as they are short."""
         ceiling = self.limit(limit)
         if len(builds) >= ceiling:
-            return [("count", "%d heavy builds running, ceiling %d" % (len(builds), ceiling))]
-        now, short = self.measure(disk), []
-        # With no other heavy build running, memory and CPU hold nothing back: waiting would not free them, and a
-        # small machine (a CI runner) would wait forever.
-        alone = not builds
+            return [self._full(builds, ceiling)]
+        return self._resource_shortages(self.measure(disk), not builds, disk, waited)
+
+    @staticmethod
+    def _full(builds: list[str], ceiling: int) -> tuple[str, str]:
+        return "count", "%d heavy builds running, ceiling %d" % (len(builds), ceiling)
+
+    def _most_load(self, now: Resources) -> float:
+        most = self.setting("max_load")
+        return now.cores * (0.9 if os.name == "nt" else 1.0) if most is None else most
+
+    def _resource_shortages(self, now: Resources, alone: bool, disk: Path, waited: float) -> list[tuple[str, str]]:
+        """The shortages of `shortages` that are the machine's. `alone`: no other heavy build runs, and then memory
+        and CPU hold nothing back: waiting would not free them, and a small machine (a CI runner) would wait
+        forever."""
+        short = []
         build, floor = self.setting("per_build_gb"), self.setting("floor_gb")
         if not alone and now.memory_gb is not None and now.memory_gb < build + floor:
             short.append(("memory", "memory short by %.1f GB (%.1f GB available, %g GB needed: %g for the build and "
                           "%g left free)" % (build + floor - now.memory_gb, now.memory_gb, build + floor, build, floor)))
-        most = self.setting("max_load")
-        if most is None:
-            most = now.cores * (0.9 if os.name == "nt" else 1.0)
+        most = self._most_load(now)
         patience = self.setting("max_load_wait_s")
         if not alone and now.load is not None and now.load >= most and (patience is None or waited < patience):
             short.append(("load", "CPU load %.1f is not below %.1f (%d cores)" % (now.load, most, now.cores)))
@@ -497,6 +508,51 @@ class Slot:
             short.append(("disk", "the disk of %s has %.1f GB free, %.1f GB short of the %g GB floor"
                           % (disk, now.disk_free_gb, least - now.disk_free_gb, least)))
         return short
+
+    # -- what --status shows ----------------------------------------------------------------------------------
+
+    def waiting(self, now: float) -> list[dict[str, Any]]:
+        """The live callers in the queue, in the order they will be admitted. Reads only."""
+        try:
+            names = sorted(os.listdir(self.config.queue))
+        except OSError:
+            return []
+        found = []
+        for name in names:
+            match = TICKET.fullmatch(name)
+            if not match or _ticket_dead(self.config.queue / name, int(match[1])):
+                continue
+            pid, arrived = int(match[1]), int(name.split("-")[0])
+            front = arrived < FRONT_OFFSET_NS
+            since = (arrived + (FRONT_OFFSET_NS if front else 0)) / 1e9
+            line, folder = _procs.details(pid)
+            found.append({"pid": pid, "since": datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          "seconds": round(max(0.0, now - since), 1), "front": front, "folder": folder,
+                          "command": line})
+        return found
+
+    def status(self, builds: "Builds | None" = None, *, limit: int | None = None, disk: Path | None = None,
+               now: float | None = None) -> dict[str, Any]:
+        """The running heavy builds, the callers waiting and what a new build is short of. Takes no slot and no
+        lock, and writes nothing."""
+        disk = Path(disk or os.environ.get("CARGO_TARGET_DIR") or Path.cwd())
+        running = (builds or Builds(self.config, sample=STATUS_SAMPLE)).look()
+        counted = [build.label for build in running if not build.idle]
+        ceiling, measured = self.limit(limit), self.measure(disk)
+        short = [self._full(counted, ceiling)] if len(counted) >= ceiling else []
+        short += self._resource_shortages(measured, not counted, disk, 0.0)
+        return {
+            "builds": [{"system": b.system, "name": b.name, "pid": b.pid, "seconds": b.seconds, "folder": b.folder,
+                        "command": b.line, "idle": b.idle} for b in running],
+            "ceiling": ceiling,
+            "waiting": self.waiting(time.time() if now is None else now),
+            "measures": {"memory_gb": measured.memory_gb,
+                         "memory_needed_gb": self.setting("per_build_gb") + self.setting("floor_gb"),
+                         "load": measured.load, "load_limit": self._most_load(measured), "cores": measured.cores,
+                         "disk": str(disk), "disk_free_gb": measured.disk_free_gb,
+                         "disk_floor_gb": self.setting("disk_floor_gb")},
+            "short": [{"measure": measure, "text": text} for measure, text in short],
+        }
 
     # -- the queue --------------------------------------------------------------------------------------------
 

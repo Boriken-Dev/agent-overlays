@@ -19,6 +19,9 @@ $AGENTS_PYTHON -I $ENGINEERING_OVERLAY_ROOT/skills/build-slot/build_slot.py --he
 
 When the overlay's `[scripts]` launcher is on `PATH`, invoke `build-slot` directly.
 
+To see why a build waits, without joining the queue: `build-slot --status` (`--json` for data) lists the running
+builds, who waits and since when, and what a new build is short of.
+
 ## When a build is admitted
 
 A heavy build over ten minutes old whose process tree uses no CPU between two samples is idle and takes no slot

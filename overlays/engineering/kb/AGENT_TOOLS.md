@@ -91,7 +91,7 @@ exec = ["wsl.exe", "-d", "MyDistro", "-u", "builder", "--"]   # instead of the d
 
 ## Commands
 
-### `build-slot [--limit N] [--max-wait S] [--every S] [--settle S] -- CMD...`
+### `build-slot [--limit N] [--max-wait S] [--every S] [--settle S] -- CMD...`, `build-slot --status [--json]`
 
 Runs a heavy build (a running cargo, rustc, Flutter test, Dart build or test) only while this machine has room for it.
 With no command it only waits for room.
@@ -117,6 +117,10 @@ With no command it only waits for room.
   7200), with what runs and what is short; 127: command not found, said at once, without queueing.
 - The state files are those of earlier `build_slot.py` scripts, so old and new callers share one limit and one gate and
   may run at the same time.
+- `--status` runs nothing, takes no slot and no lock and writes nothing. It prints the heavy builds running (system,
+  program, pid, how long, the folder where it can be read, idle ones marked), the callers waiting, in order and since
+  when, and what a new build is short of (the ceiling, memory, CPU, disk) beside each measure and its limit. It samples
+  idle builds over one second. `--json` prints `{builds, ceiling, waiting, measures, short}`; times are UTC.
 
 ### `gate run WORKTREE [--step NAME]... [--out DIR] [--fail-fast] [--full] [--base REF] [--plan]`
 

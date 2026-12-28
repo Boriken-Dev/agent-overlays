@@ -4,6 +4,7 @@ callers can run at the same time."""
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -311,6 +312,76 @@ def test_this_process_is_listed_with_its_folder_and_times():
     assert me.line and me.age is not None and me.age >= 0
     if os.name == "nt" or sys.platform.startswith("linux"):
         assert me.cpu > 0 and Path(me.cwd) == Path.cwd()
+
+
+# --- --status --------------------------------------------------------------------------------------------------
+
+
+def everything_under(folder):
+    return sorted((str(p), p.stat().st_mtime_ns) for p in folder.rglob("*"))
+
+
+def test_status_says_what_runs_who_waits_and_what_is_short(slot_dir, waiting_process, monkeypatch):
+    for name in _slots.SETTINGS:
+        monkeypatch.delenv(_slots.SETTINGS[name][0], raising=False)
+    second = leave_ticket(slot_dir, 1_700_000_100_000_000_000, waiting_process.pid)
+    first = leave_ticket(slot_dir, 1_700_000_200_000_000_000 - _slots.FRONT_OFFSET_NS, os.getpid())
+    dead = leave_ticket(slot_dir, 5, 999_999_999, start="1")
+    before = everything_under(slot_dir)
+    builds, _, _ = watch([proc(10, 1, "cargo", 4.0, age=30.0, line="cargo test", cwd="/work/one"),
+                          proc(20, 1, "flutter_tester", 1.0, age=700_000.0)])
+    slot = _slots.Slot(_slots.SlotConfig(dir=slot_dir), say=lambda m: None,
+                       measure=lambda disk: resources(memory=10.0, load=13.0, disk=12.0))
+    found = slot.status(builds, disk=slot_dir, now=1_700_000_300.0)
+
+    assert [(b["pid"], b["name"], b["seconds"], b["folder"], b["idle"]) for b in found["builds"]] == [
+        (10, "cargo", 30.0, "/work/one", False), (20, "flutter_tester", 700_000.0, None, True)]
+    assert found["ceiling"] == 8
+    # A caller marked to go first is listed first, with the time it really came.
+    assert [(w["pid"], w["since"], w["seconds"], w["front"]) for w in found["waiting"]] == [
+        (os.getpid(), "2023-11-14T22:16:40Z", 100.0, True),
+        (waiting_process.pid, "2023-11-14T22:15:00Z", 200.0, False)]
+    assert [s["measure"] for s in found["short"]] == ["memory", "load", "disk"]
+    measures = found["measures"]
+    assert (measures["memory_gb"], measures["memory_needed_gb"], measures["load"], measures["disk_free_gb"],
+            measures["disk_floor_gb"]) == (10.0, 14.0, 13.0, 12.0, 20.0)
+    assert dead.exists() and first.exists() and second.exists()
+    assert everything_under(slot_dir) == before  # read-only
+
+
+def test_status_at_the_ceiling_says_so_beside_the_measures(slot_dir, real_floors):
+    builds, _, _ = watch([proc(10, 1, "cargo", 4.0, age=30.0)])
+    slot = _slots.Slot(_slots.SlotConfig(dir=slot_dir, limit=1), measure=lambda disk: resources(disk=5.0))
+    assert [s["measure"] for s in slot.status(builds, disk=slot_dir)["short"]] == ["count", "disk"]
+    assert not slot_dir.exists()
+
+
+def test_the_status_command_takes_no_slot(slot_dir, capsys):
+    started = time.monotonic()
+    assert duho.parse(build_slot.BuildSlot, ["--status", "--json"])() == 0
+    data = json.loads(capsys.readouterr().out)
+    assert set(data) == {"builds", "ceiling", "waiting", "measures", "short"} and data["waiting"] == []
+    assert duho.parse(build_slot.BuildSlot, ["--status"])() == 0
+    text = capsys.readouterr().out
+    assert "heavy builds:" in text and "waiting: nobody" in text and "a new build" in text
+    assert not slot_dir.exists()
+    assert time.monotonic() - started < 60
+
+
+def test_the_status_text_names_each_build_and_waiter():
+    text = build_slot.describe({
+        "ceiling": 8,
+        "builds": [{"system": "wsl Box", "name": "flutter_tester", "pid": 7, "seconds": 615_600.0,
+                    "folder": "/home/u/p", "command": "flutter_tester x", "idle": True}],
+        "waiting": [{"pid": 41, "since": "2023-11-14T22:15:00Z", "seconds": 190.0, "front": False,
+                     "folder": None, "command": ""}],
+        "measures": {"memory_gb": 30.0, "memory_needed_gb": 14.0, "load": None, "load_limit": 12.0, "cores": 12,
+                     "disk": "/x", "disk_free_gb": 100.0, "disk_floor_gb": 20.0},
+        "short": []})
+    assert "heavy builds: 0 counted, ceiling 8, 1 idle" in text
+    assert "wsl Box flutter_tester  pid 7  7d 3h  /home/u/p  idle, not counted" in text
+    assert "1. pid 41  since 2023-11-14T22:15:00Z (3m 10s)" in text
+    assert "a new build is short of nothing" in text and "CPU load not measured" in text
 
 
 # --- the limit ---------------------------------------------------------------------------------------------------
