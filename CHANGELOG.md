@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- private-sync: `private-sync sync` pulls and pushes the branch checked out in the folder it is given, and undoes a pull that conflicts: nothing is committed and it exits 1.
+- private-sync: the `session-start` hook undoes a pull that conflicts, links from the local copy and still exits 0.
+- private-sync: `private-sync link` links a linked git worktree's `.agents` to the main checkout's, and makes no store branch for it unless a name is given.
+- private-sync: `private-sync link` and `sync` list the files the ignore rules leave out and the kept types an existing ignore file lacks.
+- release: `build.py deps` adds a missing deps checkout on a local deps branch, reuses a worktree that has it, finds `REPO-deps` beside the main checkout from a linked worktree, and fast-forwards a checkout on that branch.
+- release: `repo-guard push` refused after something went out says what was pushed and what was not.
+- release: `repo-guard push` refreshes deps only when `build.py deps check` fails.
+- release: `flutter_web_sdk.py build` takes the web sources with LF line ends on every platform.
+- python: the reference `test.yml` pins its floors with `tools/floor_constraints.py`.
+- `tools/make_icons.py --check` compares size and pixels instead of PNG bytes.
 - engineering: `leak-check` takes a package that a manifest or lock file names, and a field defined in code, as the tree's own names too, and `public_names` in `.agents/leak-check.toml` adds a name only the repository can know is public; the plan's file name still is a hit.
 - engineering: `leak-check` takes a folder's name in either spelling (`my-parser/` for `my_parser`) and a definition with the repository's name in front as the repository's own, so a plan of that name is no hit; the plan's file name still is.
 - engineering: `plans` skips a `_` extra of a plan in the old `<name>.md` plus `<name>/` layout too, so `validate` does not fail it as a sub-plan.
@@ -27,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- private-sync: new stores keep `*.rs *.dart *.ts *.js *.c *.h *.go *.lock *.patch` and leave out `target/` and `node_modules/`.
+- rust: the reference `release.yaml` gates a release on an mdBook guide's build and dispatches `docs.yaml` at the tag.
+- rust: the standards name `coqui_syshttp::stream::Dialer` and `coqui_sslcontext` for TLS that is not HTTP, and `<app>/<app>.cfg` for an application's file; `RUST.md` says how to link with lld on ARM64 Linux.
+- engineering: before a first release, formats and protocols stay at version 1 (`REPO.md`); a brief says which processes an agent may stop (`PARALLEL.md`).
 - engineering: `records audit`, a read-only report of closed records without real evidence, uncommitted work and decisions without the owner's word; `gate run` ends with it as a warning.
 - engineering: the rules "Doing what was asked" and "Closing records", with a pointer in the always-on rules; the always-on rules also name `encoding="utf-8"` for scripts that write files, what a script may delete, and the exact ignore names in place of `CLAUDE*`.
 - engineering: a `pre-tool` hook (`hooks/guard.py`) refuses, naming the safe form: Python reading its script from standard input, kills by process name or pid file, stopping or compacting WSL, pattern deletes at the top of a shared scratch folder, a `cd` inside a compound command, `rm` on a path built from a variable, `-c` code in double quotes holding a backtick or `$(`, a `Start-Process` that leaves a console window, shell wait loops, `ssh` without `BatchMode=yes`, and an `Agent` call with no `model`. It returns at once, before loading its parser, for a call that is neither a shell's nor an agent's.

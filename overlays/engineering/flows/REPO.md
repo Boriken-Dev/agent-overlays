@@ -55,6 +55,9 @@ release, and the docs site must be redeployable between releases.
   - **Deploy job**: `permissions: pages: write` + `id-token: write` and
     `environment: name: github-pages`. Schema linters flag `github-pages` as an
     invalid environment; it is a false positive (GitHub reserves the name).
+    A workflow that calls the docs workflow with `uses:` grants both permissions on the
+    calling job; under a top-level `contents: read` the run otherwise ends in
+    `startup_failure`.
   - **Never gate publish on the docs *deploy*.** The strict docs *build* gates the
     release; the deploy stays off the build → release → publish chain.
   - **Repo settings to check first** (their errors name an API endpoint, not the
