@@ -205,6 +205,12 @@ SemVer for git tags and `CHANGELOG.md`. The manifest's own version syntax may di
   documented method, however small: `0.10.0`.
 - From `1.0.0`, ordinary SemVer resumes: additive is a minor, breaks are a major.
 
+**Before the first release, a file format, schema or protocol of the project stays at
+version 1**, and its code reads only the current form: no version bump, no reader for an
+older form, no compatibility shim, since nobody holds the old one. Check first that nothing
+was released (`git tag`, the registry). Data the user already keeps in the old form is
+converted once, by a script that is not shipped.
+
 The user names the version or release type (the Releases rule in
 `$ENGINEERING_OVERLAY_ROOT/rules/ENGINEERING.md`). Under this policy the answer to
 "these are new features, shouldn't it be a minor?" is **no**: check the documented

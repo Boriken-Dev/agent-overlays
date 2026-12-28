@@ -38,6 +38,9 @@ a file converted to LF is rewritten as CRLF.
    touch.
 6. **Say what each worktree is for**, in its name or a note, so a reader can judge
    it later without opening it.
+7. **Say which processes an agent may stop**: only those it started, confirmed by the
+   parent process or the working directory before each stop. A familiar command line
+   proves nothing: another agent, or the coordinator's own checks, runs the same one.
 
 ## The agent's first step
 
