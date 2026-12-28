@@ -58,6 +58,9 @@ files, `.cargo/` or a path in the step's `full_when` runs the whole workspace.
 
 ## A branch in progress, Dart tests, the Linux leg
 
+The Linux leg keeps its build target between runs. Files that differ from the last commit built are unpacked with the
+current time, so cargo sees them; all of them are when that commit is unknown.
+
 Settings, all in the project's `agent-tools.toml`, that make `gate run` plan a branch the way a hand-written gate script
 does; none is specific to a project.
 

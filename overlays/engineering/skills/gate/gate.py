@@ -20,7 +20,9 @@ A cargo step with `affected = true` runs only the workspace packages the changes
 `--workspace`), and is `SKIP` when none is; `--full` ignores that. `affected` prints the same choice and its reasons.
 
 `wsl` runs `[gate] wsl_steps` in a Linux distribution on a `git archive` of HEAD, with the target directory kept
-between runs and cleared once it passes `[wsl] target_max_gb`. Nothing is trimmed: the distribution is shared, and a
+between runs and cleared once it passes `[wsl] target_max_gb`. Each file is stamped with the time its content last
+changed (now, for what differs from the last commit built, or everything when that is unknown), so cargo sees a change
+that an older commit time would hide. Nothing is trimmed: the distribution is shared, and a
 trim ends any chance of recovering what another session deleted by mistake.
 
 `merge` refuses a branch that is not a fast-forward of main or whose commits carry agent attribution,
@@ -142,7 +144,7 @@ class Gate(LoggingArgs, Cli):
                 lock=_gate.NoLock() if self.no_lock else None) else 1)
 
     class Wsl(_Common):
-        """Run the Linux leg: the project's wsl_steps on an archive of HEAD."""
+        """Run wsl_steps on an archive of HEAD, refreshing changed source timestamps for the retained target."""
 
         _parsername_ = "wsl"
 

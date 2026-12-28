@@ -382,6 +382,56 @@ def test_the_linux_leg_runs_on_an_archive_and_reports_each_step(repo, tmp_path, 
     assert not (tmp_path / "gate.lock").exists()
 
 
+# What cargo does: build only when a source is newer than what the last build left in the target.
+BUILD = ('mkdir -p "$CARGO_TARGET_DIR"; out="$CARGO_TARGET_DIR/{name}.out"; '
+         'if [ ! -e "$out" ] || [ {source} -nt "$out" ]; then echo rebuilt; cp {source} "$out"; else echo fresh; fi')
+
+
+def test_wsl_makes_a_changed_file_newer_than_what_was_built_from_it(repo, tmp_path, monkeypatch):
+    bash = find_bash()
+    if bash is None:
+        pytest.skip("no usable local bash")
+    monkeypatch.setenv("BASH_FOR_TEST", bash)
+    home, out = tmp_path / "home", tmp_path / "out"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(_gate, "wsl_path", lambda p: p.resolve().as_posix())
+    # `git archive` stamps files with the commit time: these commits are all older than any build.
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+    build = {"name": "build", "run": BUILD.format(name="a", source="src/a.txt")}
+    docs = {"name": "docs", "run": BUILD.format(name="d", source="docs/d.md")}
+    wsl_config(tmp_path, [build])
+
+    def commit(text):
+        (repo / "src" / "a.txt").write_text(text, encoding="utf-8", newline="")
+        git(repo, "commit", "-qam", text)
+        return git(repo, "rev-parse", "HEAD")
+
+    slot = _slots.Slot(_slots.SlotConfig(dir=tmp_path / "slots"), lister=lambda: [], say=lambda m: None)
+
+    def gate(sha, *steps):
+        time.sleep(1.1)  # file times are recorded to the second
+        git(repo, "checkout", "-q", "--detach", sha)
+        write_project(repo, [py_step("x", "pass")], wsl_steps=list(steps))
+        assert _gate.run_wsl(repo, out=out, slot=slot, slot_options={"seconds": 0, "settle": 0, "poll": 0.05})
+        return [(out / f"wsl_{s['name']}.log").read_text(encoding="utf-8").strip() for s in steps]
+
+    first, second = commit("first"), commit("second")
+    assert gate(first, build, docs) == ["rebuilt", "rebuilt"]
+    kept = home / "gate_work-target" / "kept"
+    kept.write_text("keep", encoding="utf-8", newline="")
+    assert gate(second, build, docs) == ["rebuilt", "fresh"]
+    assert gate(second, build, docs) == ["fresh", "fresh"]
+    assert gate(first, build) == ["rebuilt"]
+    # A change that arrives while its step is left out is still newer than that step's last build.
+    assert gate(second, docs) == ["fresh"]
+    assert gate(second, build) == ["rebuilt"]
+    assert kept.read_text(encoding="utf-8") == "keep"
+    # With no record of what was built, every file counts as changed.
+    (home / "gate_work-target.built-tree").unlink()
+    assert gate(second, build, docs) == ["rebuilt", "rebuilt"]
+
+
 # --- merge ------------------------------------------------------------------------------------------------------
 
 STUB_GUARD = ("import pathlib, sys\n"

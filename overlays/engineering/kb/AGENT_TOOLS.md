@@ -148,6 +148,12 @@ into `[wsl] home`/`gate_NAME`, each step runs there with `CARGO_TARGET_DIR` set 
 passes `[wsl] target_max_gb`; the clone is removed. The gate never runs `fstrim`: the distribution is shared, and a
 trim ends any chance of recovering what another session deleted by mistake.
 
+`git archive` stamps files with the commit time, which can be older than the last build, so cargo would not see the
+change. The commit built and, for each file and folder, when its content last changed are kept beside the target
+(`gate_NAME-target.built-tree`), and each unpacked file gets that time: what differs from the last commit built gets the
+current time, and so does everything when that record is missing. A change stays newer than a step's last build even
+when that step was left out of the run that brought it.
+
 ### `gate merge BRANCH [-C DIR] [--no-push] [--out DIR] [--full]`
 
 In a repository on its main branch: refuses a branch that is not a fast-forward of main or whose commits carry agent

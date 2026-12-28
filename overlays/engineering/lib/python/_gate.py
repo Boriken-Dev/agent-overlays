@@ -568,13 +568,33 @@ def wsl_script(config: at.Config, name: str, steps: list[dict[str, Any]], archiv
         "#!/bin/bash",
         f"CLONE={home_sh}/gate_{name}",
         f"TARGET={home_sh}/gate_{name}-target",
+        f"TREE={quote(out + '/wsl.tree')}",
+        'BUILT="$TARGET.built-tree"',
         "trim() {",
         '  gb=$(du -s --block-size=1G "$TARGET" 2>/dev/null | cut -f1)',
-        f'  if [ "${{gb:-0}}" -gt {cap} ]; then rm -rf "$TARGET"; echo "cleared target (${{gb}} GB)"; fi',
+        f'  if [ "${{gb:-0}}" -gt {cap} ]; then rm -rf "$TARGET"; rm -f "$BUILT"; echo "cleared target (${{gb}} GB)"; fi',
         "}",
         "trim",
         "trap trim EXIT",
         'rm -rf "$CLONE" && mkdir -p "$CLONE" && tar -xf - -C "$CLONE" < ' + quote(archive) + ' || { echo "unpack=1"; exit 1; }',
+        # Cargo rebuilds what is older than a source, and `git archive` stamps the commit time, which can be older than
+        # the last build. So each file gets the time of the run that first saw its content, recorded beside the target:
+        # a change stays newer than every build made before it, whichever steps run.
+        "refresh() (",
+        "  set -o pipefail",
+        '  cd "$CLONE" || exit 1',
+        '  old="$BUILT"; [ -d "$TARGET" ] && [ -f "$old" ] || old=/dev/null',
+        r"""  LC_ALL=C awk -v now="$(date -u +%Y-%m-%dT%H:%M:%SZ)" '""",
+        r"""    FILENAME == ARGV[1] { if (FNR > 1) { i = index($0, "\t"); seen[substr($0, i + 1)] = substr($0, 1, i - 1) }; next }""",
+        "    FNR == 1 { print; next }",
+        r"""    { print (($0 in seen) ? seen[$0] : now) "\t" $0 }' "$old" "$TREE" > "$BUILT.new" || exit 1""",
+        '  tail -n +2 "$BUILT.new" | cut -f1 | sort -u | while read -r stamp; do',
+        r"""    tail -n +2 "$BUILT.new" | LC_ALL=C awk -v s="$stamp" 'index($0, s "\t") == 1' | cut -f3- | tr '\n' '\0' |""",
+        '      xargs -0 touch -c -h -d "$stamp" -- || exit 1',
+        "  done || exit 1",
+        '  mv -f "$BUILT.new" "$BUILT"',
+        ")",
+        'refresh || { rm -f "$BUILT"; echo "refresh=1"; exit 1; }',
         'export CARGO_TARGET_DIR="$TARGET"',
         f"export CARGO_BUILD_JOBS={int(jobs)}",
         "failed=0",
@@ -621,17 +641,22 @@ def run_wsl(worktree: Path, *, out: Path | None = None, lock: _slots.GateLock | 
         return True
     if not steps:
         return True
-    archive = out / "src.tar"
-    git(worktree, "archive", "--format=tar", "-o", str(archive), "HEAD")
-    script = out / "wsl.sh"
-    script.write_text(wsl_script(config, worktree.name, steps, wsl_path(archive), wsl_path(out)),
-                      encoding="utf-8", newline="")
     own_lock = lock is None
     lock = lock or lock_for(config, f"{worktree.name}-wsl", lock_every)
     if own_lock:
         lock.acquire()
     slot = slot or _slots.Slot(_slots.SlotConfig.from_config(config))
+    archive, tree = out / "src.tar", out / "wsl.tree"
     try:
+        log_folder(out)
+        commit = git(worktree, "rev-parse", "HEAD")
+        git(worktree, "archive", "--format=tar", "-o", str(archive), commit)
+        # The commit, then one line for each file and folder in it: "<mode> <type> <object>\t<path>".
+        entries = subprocess.check_output(["git", "-C", str(worktree), "ls-tree", "-rtz", commit])
+        tree.write_bytes(commit.encode("ascii") + b"\n" + b"".join(row + b"\n" for row in entries.split(b"\0") if row))
+        script = out / "wsl.sh"
+        script.write_text(wsl_script(config, worktree.name, steps, wsl_path(archive), wsl_path(out)),
+                          encoding="utf-8", newline="")
         options = {k: v for k, v in (slot_options or {}).items() if k in ("limit", "max_wait", "every", "settle", "poll")}
         env = dict(os.environ, MSYS_NO_PATHCONV="1")
         with (out / "wsl.verdict").open("w", encoding="utf-8", newline="") as verdict:
@@ -640,6 +665,7 @@ def run_wsl(worktree: Path, *, out: Path | None = None, lock: _slots.GateLock | 
         text = (out / "wsl.verdict").read_text(encoding="utf-8", errors="replace")
     finally:
         archive.unlink(missing_ok=True)
+        tree.unlink(missing_ok=True)
         if own_lock:
             lock.release()
     results = dict(re.findall(r"^(\S+)=(\d+)$", text, re.MULTILINE))
@@ -650,6 +676,9 @@ def run_wsl(worktree: Path, *, out: Path | None = None, lock: _slots.GateLock | 
         say(f"{'PASS' if passed else 'FAIL'} wsl:{step['name']}" + ("" if passed else f"  (see {out / ('wsl_' + step['name'] + '.log')})"))
     if "unpack=1" in text:
         say("FAIL wsl:unpack")
+        ok = False
+    if "refresh=1" in text:
+        say("FAIL wsl:refresh")
         ok = False
     return ok
 
