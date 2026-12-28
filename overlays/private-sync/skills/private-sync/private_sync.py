@@ -138,7 +138,8 @@ class PrivateSync(LoggingArgs, Cli):
         with `--remote` bootstrapping a fresh repo (`git init` and `origin`). A pull
         that conflicts is undone, nothing is committed, and the exit code is 1. To
         sync one project's worktree and nothing else, name it as the agents dir:
-        `private-sync sync --agents-dir <project>/.agents`. When
+        `private-sync sync --agents-dir <project>/.agents`. The files the store's
+        ignore rules leave out are listed. When
         `DOTAGENTS_AGENTS_TOKEN` is set the pull and push authenticate against
         github.com with that token, bypassing a hosted runner's rewrite of github
         traffic."""

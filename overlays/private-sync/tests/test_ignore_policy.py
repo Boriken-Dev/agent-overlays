@@ -23,9 +23,12 @@ def _repo(tmp_path):
 
 
 KEPT = ["AGENTS.md", "plans/a.md", "dotagents/cmds/x.py", "kb/n.toml", "plans/.gitkeep",
-        ".gitignore", "overlays/demo/.dotagents-install.json"]
+        ".gitignore", "overlays/demo/.dotagents-install.json",
+        "tools/app/src/main.rs", "tools/app/Cargo.lock", "tools/a.dart", "tools/a.ts", "tools/a.js", "tools/a.c",
+        "tools/a.h", "tools/a.go", "tools/fix.patch"]
 DROPPED = ["data.sqlite", "build/out.bin", "scratch/a.md", "tmp/b.md", ".pyvenv/x/y.py",
-           "AGENTS.local.md", "dir/__pycache__/m.py", "notes.docx"]
+           "AGENTS.local.md", "dir/__pycache__/m.py", "notes.docx",
+           "tools/app/target/debug/build/out.rs", "tools/node_modules/dep/index.js"]
 
 
 def test_the_default_block_keeps_only_what_it_names(tmp_path, monkeypatch):
@@ -69,6 +72,17 @@ def test_a_store_with_the_current_block_gets_no_notice(tmp_path, monkeypatch):
     seen = []
     assert ensure_store_gitignore(tmp_path, log=lambda *a: seen.append(a)) is False
     assert seen == []
+
+
+def test_an_unmarked_file_that_already_ignores_everything_is_the_owners(tmp_path, monkeypatch):
+    monkeypatch.delenv(_link.IGNORE_POLICY_ENV, raising=False)
+    path = tmp_path / ".gitignore"
+    old = b"*\n!*/\n!*.md\n# *.rs\n"
+    path.write_bytes(old)
+    assert ensure_store_gitignore(tmp_path) is False
+    assert path.read_bytes() == old
+    lacking = _link._lacking_types(path)
+    assert "*.dart" in lacking and "*.rs" not in lacking, "a comment naming a type is a decision"
 
 
 def test_an_existing_rule_of_the_store_still_wins_over_the_block(tmp_path, monkeypatch):

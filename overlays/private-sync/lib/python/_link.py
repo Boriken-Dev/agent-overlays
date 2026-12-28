@@ -32,6 +32,7 @@ can load it by path with no dependency or PYTHONPATH setup.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -303,7 +304,7 @@ def _holds_nothing(folder: Path) -> bool:
                    for root, dirs, files in os.walk(str(folder)))
 
 
-def _link_to_main(project_dir: Path, main: "Path | None", *, dry_run: bool, log) -> None:
+def _link_to_main(project_dir: Path, main: "Path | None", agents_dir: Path, *, dry_run: bool, log) -> None:
     """Link a linked worktree's ``.agents`` to the main checkout's. One that holds something, or is a
     checkout or a link already, is left as it is; so is a worktree whose main checkout has none."""
     target = project_dir / ".agents"
@@ -311,6 +312,7 @@ def _link_to_main(project_dir: Path, main: "Path | None", *, dry_run: bool, log)
     if store is not None and _is_link_to(target, store):
         log("linked (already): %s/.agents -> %s", project_dir.name, store)
         _warn_gitignore(project_dir, log)
+        _report_left_out(store, agents_dir, log)
         return
     if _is_link(target) or target.exists() and not (target.is_dir() and _holds_nothing(target)):
         log("skip: %s is a linked git worktree with an .agents of its own; leaving it as it is", project_dir.name)
@@ -328,6 +330,7 @@ def _link_to_main(project_dir: Path, main: "Path | None", *, dry_run: bool, log)
             return
     log("linked: %s/.agents -> %s (the main checkout's)", project_dir.name, store)
     _warn_gitignore(project_dir, log)
+    _report_left_out(store, agents_dir, log)
 
 
 def _is_main_store(project_dir: Path, store: Path) -> bool:
@@ -400,7 +403,7 @@ def link_project(
     if name is None and not explicit:
         linked, main = _linked_worktree(project_dir)
         if linked:
-            _link_to_main(project_dir, main, dry_run=dry_run, log=log)
+            _link_to_main(project_dir, main, agents_dir, dry_run=dry_run, log=log)
             return project_dir.name
     name = resolve_name(project_dir, name)
     if explicit and copy:
@@ -425,6 +428,7 @@ def link_project(
             _seed_store(store, dry_run)
         log("linked (already): %s/.agents -> %s", project_dir.name, store)
         _warn_gitignore(project_dir, log)
+        _report_left_out(store, agents_dir, log)
         return name
 
     # A .agents whose files are TRACKED by the project's own repo is public
@@ -528,10 +532,12 @@ def link_project(
                 _copy_tree(store, target, overwrite=True)
                 log("copied store -> %s/.agents [copy fallback]", project_dir.name)
                 _warn_gitignore(project_dir, log)
+                _report_left_out(store, agents_dir, log)
                 return name
         log("linked: %s/.agents -> %s", project_dir.name, store)
 
     _warn_gitignore(project_dir, log)
+    _report_left_out(store, agents_dir, log)
     return name
 
 
@@ -579,12 +585,14 @@ IGNORE_POLICIES = ("deny-all", "allow-all")
 KEPT_NAMES = (
     "*.md", "*.toml", "*.json", "*.yaml", "*.yml", "*.txt", "*.cfg", "*.py", "*.sh", "*.ps1",
     "*.png", "*.svg", "*.jpg",
+    "*.rs", "*.dart", "*.ts", "*.js", "*.c", "*.h", "*.go", "*.lock", "*.patch",
     ".gitignore", ".gitattributes", ".gitkeep", ".ignore", ".dotagents-install.json",
 )
 
-#: Always left out, after the kept names so they win.
+#: Always left out, after the kept names so they win. ``target/`` and ``node_modules/`` hold
+#: generated and downloaded files of the kept source types.
 DENIED_NAMES = (
-    "scratch/", "tmp/", "__pycache__/", ".*/", "*.local.*", "local.env", "**/logs/*.txt",
+    "scratch/", "tmp/", "__pycache__/", "target/", "node_modules/", ".*/", "*.local.*", "local.env", "**/logs/*.txt",
 )
 
 
@@ -612,6 +620,92 @@ def branch_ignore_lines(log=None) -> "list[str]":
     if ignore_policy(log) == "allow-all":
         return list(BRANCH_IGNORE)
     return list(BRANCH_IGNORE_DENY_ALL)
+
+
+#: Folders whose left-out files are only counted: throwaway ones and caches.
+_THROWAWAY = {"scratch", "tmp", "__pycache__", "target", "node_modules", "venv", ".venv", ".pyvenv", ".cache",
+              ".tox", ".nox"}
+#: Names that look like a secret; they are counted, never printed.
+_SECRET_NAME = re.compile(
+    r"secret|passw|credential|private[-_]?key|(^|[^a-z])tokens?([^a-z]|$)|(^|\.)env(\.|$)|^id_(rsa|dsa|ecdsa|ed25519)"
+    r"|\.(pem|key|pfx|p12|jks|keystore|kdbx|ppk|gpg)$|^\.?(netrc|npmrc|pypirc|pgpass)$", re.IGNORECASE)
+#: How many left-out paths are named.
+LEFT_OUT_SHOWN = 10
+
+
+def _left_out(root: Path, within: str = "") -> "tuple[list[str], int, int]":
+    """What the ignore rules of the repository ``root`` leave out (under ``within``): the paths to
+    name, how many are throwaway files or caches, and how many have a name like a secret. A folder
+    ignored as a whole is one path."""
+    # --directory: git does not walk into a folder that is ignored as a whole.
+    res = _git(root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory",
+               *(["--", ":(literal)" + within] if within else []), capture=True)
+    if res.returncode:
+        return [], 0, 0
+    entries = [entry for entry in res.stdout.split("\0") if entry]
+    # A folder in which every file is ignored one by one is listed beside its files.
+    parents = {entry.rstrip("/").rpartition("/")[0] for entry in entries}
+    venvs: "dict[str, bool]" = {}
+
+    def throwaway(entry: str) -> bool:
+        parts = entry.split("/")[:-1]  # the folders; "a/b/" ends in an empty part
+        for depth, part in enumerate(parts, 1):
+            folder = "/".join(parts[:depth])
+            if folder not in venvs:
+                venvs[folder] = os.path.exists(os.path.join(str(root), folder, "pyvenv.cfg"))
+            if part in _THROWAWAY or part.startswith(".") and part.endswith("_cache") or venvs[folder]:
+                return True
+        return False
+
+    named, thrown, secret = [], 0, 0
+    for entry in entries:
+        if entry.endswith("/") and entry[:-1] in parents:
+            continue
+        if throwaway(entry):
+            thrown += 1
+        elif any(_SECRET_NAME.search(part) for part in entry.split("/") if part):
+            secret += 1
+        else:
+            named.append(entry)
+    return sorted(named), thrown, secret
+
+
+def _lacking_types(gitignore: Path) -> "list[str]":
+    """The kept names an ignore file that keeps only what it names says nothing about. A line with
+    the name in it, even a comment (``# *.jpg``), is the owner's decision."""
+    try:
+        lines = [line.strip() for line in gitignore.read_text(encoding="utf-8", errors="replace").splitlines()]
+    except OSError:
+        return []
+    said = {line.lstrip("#! ") for line in lines}
+    return [name for name in KEPT_NAMES if name not in said] if "*" in lines else []
+
+
+def _report_left_out(store: Path, agents_dir: Path, log) -> None:
+    """Say what the ignore rules keep out of ``store``: a checkout of its own, or a folder of the
+    git-kept ``agents_dir``."""
+    root, within = Path(os.path.realpath(str(store))), ""
+    if not (root / ".git").exists():
+        home = Path(os.path.realpath(str(agents_dir)))
+        if not (home / ".git").exists() or home not in root.parents:
+            return
+        root, within = home, root.relative_to(home).as_posix()
+    named, thrown, secret = _left_out(root, within)
+    if named:
+        log("note: the ignore rules of %s leave out %d path(s), which are not backed up:", root, len(named))
+        for path in named[:LEFT_OUT_SHOWN]:
+            log("  %s", path)
+        if len(named) > LEFT_OUT_SHOWN:
+            log("  ... and %d more", len(named) - LEFT_OUT_SHOWN)
+    counts = ["%d in scratch, tmp or a cache" % thrown] * bool(thrown)
+    counts += ["%d with a name that looks like a secret" % secret] * bool(secret)
+    if counts:
+        log("note: left out and not listed: %s", ", ".join(counts))
+    lacking = _lacking_types(root / ".gitignore")
+    if lacking:
+        log("note: %s does not keep these file types: %s. To keep one, add a line such as `!%s` beside the "
+            "`!*.md` line, and `target/` and `node_modules/` below it; a comment naming the type (`# %s`) "
+            "ends this note", root / ".gitignore", " ".join(lacking), lacking[0], lacking[0])
 
 
 def branch_layout(agents_dir: Path, name: str, store_dir=None) -> bool:
@@ -691,6 +785,7 @@ def _link_branch(project_dir: Path, agents_dir: Path, name: str, *, force: bool,
     if have == name:
         log("linked (already): %s/.agents is the %s branch", project_dir.name, name)
         _warn_gitignore(project_dir, log)
+        _report_left_out(target, agents_dir, log)
         return name
     if have is not None or (target.is_dir() and not _is_link(target)
                             and (target / ".git").exists()):
@@ -753,6 +848,7 @@ def _link_branch(project_dir: Path, agents_dir: Path, name: str, *, force: bool,
         _gitout(target, "commit", "-q", "-m", "chore: %s's .agents adopted onto its branch" % name)
         log("committed the adopted files on %s", name)
     _warn_gitignore(project_dir, log)
+    _report_left_out(target, agents_dir, log)
     return name
 
 
@@ -866,6 +962,7 @@ def _link_clone(project_dir: Path, url: str, branch: str, *, force: bool,
         origin = _origin_url(target)
         if origin and _same_url(origin, url) and head == branch:
             log("linked (already): %s/.agents is %s on %s", project_dir.name, url, branch)
+            _report_left_out(target, target, log)
             return
         if not force:
             log("skip: %s/.agents is a checkout of %s; re-run with --force to back it up "
@@ -920,6 +1017,7 @@ def _link_clone(project_dir: Path, url: str, branch: str, *, force: bool,
     if _gitout(target, "status", "--porcelain").stdout.strip():
         _gitout(target, "commit", "-q", "-m", "chore: the project's .agents adopted onto %s" % branch)
         log("committed the adopted files on %s", branch)
+    _report_left_out(target, target, log)
 
 
 def link_store_repo(project_dir: Path, agents_dir: Path, name: str, repo: str,
@@ -1096,6 +1194,7 @@ def _sync_repo(target: Path, message: str, *, pull: bool, push: bool, config_arg
             _pull(target, *there, config_args=config_args, auth_env=auth_env, log=log)
         if before_add is not None:
             before_add()
+        _report_left_out(target, target, log)
         _git(target, "add", "-A")
         if (_git(target, "status", "--porcelain", capture=True).stdout or "").strip():
             log("git commit -m %r (%s)", message, local or "detached HEAD")
@@ -1199,8 +1298,9 @@ def ensure_store_gitignore(agents_dir: Path, *, dry_run: bool = False, log=None)
 
     A file that already carries ``STORE_IGNORE_MARK`` is left alone, whatever its other lines say:
     removing a rule from the block, or adding a ``!`` exception after it, is how a store opts out of
-    one. One written before policies existed gets a one-line notice through ``log``. The file keeps
-    the line ending it has.
+    one. One written before policies existed gets a one-line notice through ``log``. A file without
+    the mark that already ignores everything (a ``*`` line) is the owner's own deny-all and is left
+    alone too. The file keeps the line ending it has.
     """
     path = Path(agents_dir) / ".gitignore"
     try:
@@ -1213,6 +1313,8 @@ def ensure_store_gitignore(agents_dir: Path, *, dry_run: bool = False, log=None)
             log("gitignore: %s has the allow-all block of earlier versions, which keeps every file "
                 "it does not list; delete it from the line '%s' on to be given the default, which "
                 "keeps only named file types", path, STORE_IGNORE_MARK)
+        return False
+    if any(line.strip() == "*" for line in lines):
         return False
     policy = ignore_policy(log)
     if log:
@@ -1293,7 +1395,7 @@ def _git(
     run_env = {**os.environ, **env} if env else None
     command = ["git", *([] if maintenance else NO_MAINTENANCE), *(config_args or []),
                "-C", str(agents_dir), *args]
-    options: dict = {"stdin": subprocess.DEVNULL, "env": run_env, "text": True}
+    options: dict = {"stdin": subprocess.DEVNULL, "env": run_env, "encoding": "utf-8", "errors": "replace"}
     if capture:
         options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if os.name == "nt":

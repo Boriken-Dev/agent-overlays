@@ -161,19 +161,33 @@ policy is **deny-all**: everything is ignored except the file types the block na
 !*/
 !*.md   !*.toml   !*.json   !*.yaml   !*.yml   !*.txt   !*.cfg
 !*.py   !*.sh     !*.ps1    !*.png    !*.svg   !*.jpg
+!*.rs   !*.dart   !*.ts     !*.js     !*.c     !*.h     !*.go   !*.lock  !*.patch
 !.gitignore  !.gitattributes  !.gitkeep  !.ignore  !.dotagents-install.json
-scratch/  tmp/  __pycache__/  .*/  *.local.*  local.env  **/logs/*.txt
+scratch/  tmp/  __pycache__/  target/  node_modules/  .*/  *.local.*  local.env  **/logs/*.txt
 ```
 
 (each name is its own line in the file). A file of any other type (a database, a
 `.docx`, a binary) is not synced: add a `!pattern` line to keep one.
 
-- `scratch/`, `tmp/` and `__pycache__/` are throwaway directories, and `.*/` leaves out
+- `scratch/`, `tmp/` and `__pycache__/` are throwaway directories, `target/` and `node_modules/` hold
+  build output and downloads, and `.*/` leaves out
   hidden directories (tool caches, the overlay source cache, venvs).
 - `*.local.*` and `local.env` are the machine-local overrides (`AGENTS.local.md`, a
   project's `local.env`), which are never shared.
 - On a store that already has a `.gitignore`, the deny-all block goes **above** its
-  rules, so a rule the store already has wins over the block.
+  rules, so a rule the store already has wins over the block. A file that already ignores
+  everything (a `*` line) is given no block.
+
+**What was left out is said.** `link` and `sync` print how many paths the rules leave out and name the
+first ten (a folder ignored as a whole is one path). Files under `scratch/`, `tmp/`, a cache
+(`__pycache__`, `target`, `node_modules`, a virtual environment) and names that look like a secret are
+only counted.
+
+**An existing deny-all file is yours** and is never changed. When it says nothing about a
+type the current defaults keep, `link` and `sync` name the types it lacks: add a line such as `!*.rs`
+beside its `!*.md` line to keep one (and `target/` and `node_modules/` below it, so build output and
+downloads of the kept types stay out), or a comment naming the type (`# *.rs`) to leave it out without
+being told again.
 
 **Changing it**: `AGENTS_STORE_IGNORE=allow-all` writes the earlier block instead, which
 keeps every file it does not list (hidden files and directories, the throwaway
