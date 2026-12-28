@@ -7,14 +7,15 @@ name: Docs
 # release.yaml (three workflow files: test, release, docs) so the book
 # can be rebuilt/redeployed without cutting a release. When present, this
 # workflow owns ALL Pages deploys (main = latest, release = the version just
-# shipped): release.yaml GATES on the book build and creates the release object;
-# publishing it fires `release: published`, which triggers THIS workflow to
-# deploy -- so the release path never deploys Pages itself.
+# shipped): release.yaml GATES on the book build, then dispatches this one at its
+# tag -- so the release path never deploys Pages itself.
 #
 # Triggers:
-#   - release published (a v* release ships its matching book).
 #   - push to the default branch touching the book sources.
-#   - workflow_dispatch, for a manual redeploy against any ref.
+#   - workflow_dispatch, for a manual redeploy against any ref, and the one a
+#     release uses.
+#   - release published, for a release made by hand (one made with
+#     GITHUB_TOKEN fires no `release` event for other workflows).
 on:
   release:
     types: [published]

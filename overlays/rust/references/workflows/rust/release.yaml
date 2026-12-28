@@ -7,6 +7,7 @@ name: Release
 # workflow is needed for that part. Enable the companion docs.yaml (the
 # three-workflow standard: test, release, docs) only if the project ships a narrative mdBook guide
 # beyond bare API docs (see kb/RUST.md); the release path never deploys Pages.
+# With a guide, this file gates the release on its build and dispatches docs.yaml.
 on:
   push:
     tags:
@@ -48,9 +49,29 @@ jobs:
           name: dist
           path: target/package/*.crate
 
+  # OPTIONAL, with docs.yaml: both docs jobs do nothing unless the crate has an
+  # mdBook guide (book.toml). Docs are DEPLOYED by docs.yaml; this job only GATES
+  # the release on the book's build, so a broken guide never ships.
+  docs-gate:
+    name: Docs build gate (no deploy)
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      book: ${{ steps.book.outputs.present }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: book
+        run: echo "present=${{ hashFiles('book.toml') != '' }}" >> "$GITHUB_OUTPUT"
+      - name: Install mdBook
+        if: steps.book.outputs.present == 'true'
+        run: cargo install mdbook
+      - name: Build book (gate only)
+        if: steps.book.outputs.present == 'true'
+        run: mdbook build
+
   github-release:
     name: Create GitHub Release
-    needs: build
+    needs: [build, docs-gate]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -110,3 +131,22 @@ jobs:
       # token is the only option (see kb/RUST.md).
       - name: Publish
         run: cargo publish --all-features --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  # Events made with the workflow's own GITHUB_TOKEN, such as the release above,
+  # start no workflows, so docs.yaml cannot listen for the release itself. A
+  # workflow_dispatch is the exception: it deploys the guide at this tag. A
+  # pre-release leaves the published docs alone. Off the publish chain, so a
+  # docs problem never blocks a crate that passed its tests.
+  docs-deploy:
+    name: Deploy the docs for this release
+    needs: [github-release, docs-gate]
+    if: ${{ !contains(github.ref_name, '-') && needs.docs-gate.outputs.book == 'true' }}
+    runs-on: ubuntu-latest
+    # A repository that calls docs.yaml with `uses:` instead must grant pages: write and id-token: write on that calling job, or the run ends in startup_failure.
+    permissions:
+      actions: write # Required to dispatch docs.yaml with GITHUB_TOKEN.
+    steps:
+      - name: Dispatch docs.yaml at this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run docs.yaml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
