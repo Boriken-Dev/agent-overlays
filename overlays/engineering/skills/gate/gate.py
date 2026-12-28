@@ -74,7 +74,7 @@ def _guarded(call):
 
 
 class Gate(LoggingArgs, Cli):
-    """Run a project's checks before a merge: on this machine, in a Linux distribution, or both and push."""
+    """Run a project's checks before a merge. If a linked worktree has no project file, use the main checkout's."""
 
     _parsername_ = "gate"
 

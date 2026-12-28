@@ -37,9 +37,8 @@ When the overlay's `[scripts]` launcher is on `PATH`, invoke `gate` directly.
 - **Rust test steps.** `cargo test` stops at the first test binary that fails, so one known flake hides every later
   binary and forces a whole rerun. Use `cargo test --workspace --no-fail-fast` in a project's `[gate]` test step,
   then rerun only the binary that flaked.
-- **Copying the configuration.** A fresh worktree has no `.agents/`, so copy `.agents/agent-tools.toml` into it
-  before gating. Copy it again after the project's file changes, because a running gate reads the copy it started
-  with.
+- **Project configuration.** If a linked worktree has no `.agents/agent-tools.toml`, the gate uses the main
+  checkout's file and reports its path on stderr.
 
 ## Affected tests
 

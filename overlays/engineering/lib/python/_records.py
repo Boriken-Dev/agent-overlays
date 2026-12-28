@@ -1678,6 +1678,10 @@ def load_provider_settings(agents_root: Path, scope_key: str) -> "dict[str, Any]
     if tomllib is None:
         return {"provider": "markdown"}
     for candidate in (agents_root / "records.toml", agents_root / "agent-tools.toml"):
+        if candidate.name == "agent-tools.toml" and agents_root.name == ".agents":
+            from agent_tools import PROJECT_FILE, project_root
+
+            candidate = project_root(agents_root.parent) / PROJECT_FILE
         if not candidate.is_file():
             continue
         try:

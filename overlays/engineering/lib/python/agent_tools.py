@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -185,18 +186,20 @@ class Config:
 
 
 def project_root(worktree: Path | str) -> Path:
-    """The directory whose `.agents/agent-tools.toml` governs `worktree`: itself when it has one, else the
-    main checkout of a linked worktree (`.agents` is private, so a worktree never carries it)."""
+    """Use the worktree's project file if present, then look in the main checkout and report the fallback."""
     path = Path(worktree)
     if (path / PROJECT_FILE).is_file():
         return path
     try:
         common = subprocess.run(["git", "-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                capture_output=True, text=True, timeout=30).stdout.strip()
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return path
     main = Path(common).parent if common else path
-    return main if (main / PROJECT_FILE).is_file() else path
+    if (main / PROJECT_FILE).is_file():
+        print(f"using project configuration from the main checkout: {main / PROJECT_FILE}", file=sys.stderr)
+        return main
+    return path
 
 
 def load(project: Path | str | None = None, local: Path | str | None = None) -> Config:

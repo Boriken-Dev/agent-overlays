@@ -22,6 +22,8 @@ not know is refused with its path, so a misspelling is never silently ignored.
 is ever committed. A table may appear in both files only with different keys (`[gate]` does: `lock` is the machine's,
 the steps are the project's).
 
+If a linked worktree has no project file, tools read it from the main checkout and report that path on stderr.
+
 ### Project file
 
 ```toml

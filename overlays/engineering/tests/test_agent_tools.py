@@ -130,7 +130,7 @@ def test_the_environment_names_the_machine_file(tmp_path, monkeypatch):
     assert at.load(None).identity() == ("Z", "z@example.test")
 
 
-def test_a_linked_worktree_reads_the_main_checkouts_project_file(tmp_path):
+def test_a_linked_worktree_reads_the_main_checkouts_project_file(tmp_path, capsys):
     import subprocess
 
     main = tmp_path / "main"
@@ -142,3 +142,4 @@ def test_a_linked_worktree_reads_the_main_checkouts_project_file(tmp_path):
     tree = tmp_path / "wt"
     subprocess.run([*git, "worktree", "add", "-q", str(tree)], check=True)
     assert at.load(tree).get("gate", "steps")
+    assert str(main / at.PROJECT_FILE) in capsys.readouterr().err

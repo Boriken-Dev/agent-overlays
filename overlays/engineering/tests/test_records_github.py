@@ -138,6 +138,23 @@ def test_a_failing_gh_reports_its_message(gh):
         gh.list_records()
 
 
+def test_provider_reads_agent_tools_from_the_main_checkout(tmp_path, capsys):
+    import subprocess
+
+    main, tree = tmp_path / "main", tmp_path / "tree"
+    main.mkdir()
+    git = ["git", "-C", str(main), "-c", "user.name=t", "-c", "user.email=t@example.test",
+           "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", "--detach", str(tree)], check=True)
+    config = main / ".agents" / "agent-tools.toml"
+    config.parent.mkdir()
+    config.write_text('[plans]\nprovider = "github"\n', encoding="utf-8", newline="")
+    assert _records.load_provider_settings(tree / ".agents", "plans")["provider"] == "github"
+    assert str(config) in capsys.readouterr().err
+
+
 def test_commands_use_the_tracker_the_configuration_names(gh, tmp_path, monkeypatch, capsys):
     import importlib.util
 
