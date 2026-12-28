@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import tools_env  # noqa: F401  (clears the session variables)
 
 duho = pytest.importorskip("duho")
 

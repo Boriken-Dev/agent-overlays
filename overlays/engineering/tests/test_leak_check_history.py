@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import tools_env  # noqa: F401  (clears the session variables)
+
 SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "leak-check" / "leak_check_history.py"
 BASE = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 

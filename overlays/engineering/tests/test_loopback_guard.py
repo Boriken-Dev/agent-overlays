@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import tools_env  # noqa: F401  (clears the session variables)
+
 GUARD = Path(__file__).resolve().parents[1] / "references" / "loopback_guard"
 
 PROBE = r"""

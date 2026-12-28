@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+import tools_env  # noqa: F401  (clears the session variables)
 
 OVERLAY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(OVERLAY / "lib" / "python"))

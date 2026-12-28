@@ -17,6 +17,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tools_env  # noqa: F401  (clears the session variables)
+
 pytest = __import__("pytest")
 duho = pytest.importorskip("duho")
 

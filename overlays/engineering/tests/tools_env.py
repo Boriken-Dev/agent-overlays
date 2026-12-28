@@ -1,10 +1,34 @@
-"""Puts the overlay's lib/python/ on sys.path for the tests and keeps them off the real machine files: a test module
-imports `no_machine_agent_files` from here. (Not a conftest.py: the release overlay's tests import their own.)
-The commands load their library by path and do not rely on this."""
+"""The environment of this folder's tests: every test module imports it. Importing it drops the variables of the
+session, so no test loads an installed overlay or follows an agent session's settings, and puts the checkout's
+lib/python/ on sys.path. `no_machine_agent_files` also keeps a test off the real machine files.
+(Not a conftest.py: the release overlay's tests import their own.)"""
+import os
 import sys
 from pathlib import Path
 
 import pytest
+
+_SESSION = ("AGENT_TOOLS_LOCAL", "CARGO_TARGET_DIR", "CLAUDECODE", "CODEX_HOME")
+_KEPT = ("BUILD_SLOT_LEGACY",)  # names an earlier build_slot.py for the one test that runs it
+
+
+def _drop_session_variables():
+    # Before any test module loads the tools: they read some of these when imported.
+    for name in list(os.environ):
+        session = name in _SESSION or name.endswith("_OVERLAY_ROOT") or name.startswith(("AGENTS_", "BUILD_SLOT_"))
+        if session and name not in _KEPT:
+            del os.environ[name]
+    # An installed overlay's lib/python/ on PYTHONPATH would answer an import meant for the checkout.
+    entries = os.environ.get("PYTHONPATH", "").split(os.pathsep)
+    libs = [entry for entry in entries if Path(entry).parts[-2:] == ("lib", "python")
+            and (Path(entry).parents[1] / "overlay.cfg").is_file()]
+    if libs:
+        os.environ["PYTHONPATH"] = os.pathsep.join(entry for entry in entries if entry not in libs)
+        dropped = {os.path.normcase(os.path.abspath(entry)) for entry in libs}
+        sys.path[:] = [entry for entry in sys.path if os.path.normcase(os.path.abspath(entry)) not in dropped]
+
+
+_drop_session_variables()
 
 _LIB = Path(__file__).resolve().parents[1] / "lib" / "python"
 if str(_LIB) not in sys.path:

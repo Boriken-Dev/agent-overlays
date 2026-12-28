@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import tools_env  # noqa: F401  (clears the session variables)
 
 GUARD = Path(__file__).resolve().parents[1] / "hooks" / "guard.py"
 sys.path.insert(0, str(GUARD.parent))

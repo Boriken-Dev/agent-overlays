@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import tools_env  # noqa: F401  (clears the session variables)
 
 SCRIPT = Path(__file__).resolve().parents[1] / "skills" / "blob-scan" / "blob_scan.py"
 GIT_ENV = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)

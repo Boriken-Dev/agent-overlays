@@ -6,6 +6,7 @@ import venv
 from pathlib import Path
 
 import pytest
+import tools_env  # noqa: F401  (clears the session variables)
 
 LIB = Path(__file__).resolve().parents[1] / "lib" / "python"
 
