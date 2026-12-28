@@ -39,9 +39,10 @@ What is not a hit
 -----------------
 * The bare filename ``AGENTS.md``: a committed, public file that tracked text
   legitimately names.
-* The repository's own name. Its git top-level directory's basename and the
-  package names ``pyproject.toml``, ``Cargo.toml`` and ``package.json``
-  declare (``-``/``_`` spelt both ways) are blanked, as whole tokens, before
+* The repository's own name. Its git top-level directory's basename (in a
+  linked worktree the main checkout's too) and the package names
+  ``pyproject.toml``, ``Cargo.toml`` and ``package.json`` declare
+  (``-``/``_`` spelt both ways) are blanked, as whole tokens, before
   the personal markers are matched. The header counts them and never prints
   them, since a name may equal a marker.
 * A packaging manifest excluding the private directory: in ``pyproject.toml``,
@@ -642,11 +643,15 @@ def _declared_name(path: Path) -> str | None:
 
 def own_names(repo: Path) -> list[str]:
     """The names a repository publishes itself under: its top-level
-    directory's basename and the package names its manifests declare, each
-    with `-`/`_` spelt both ways, longest first."""
+    directory's basename (a linked worktree's main checkout's too) and the
+    package names its manifests declare, each with `-`/`_` spelt both ways,
+    longest first."""
     top = git_toplevel(repo)
     roots = [repo] if top is None or top == repo else [repo, top]
     names = {(top or repo).name}
+    common = git_common_dir(repo)
+    if common is not None and common.name == ".git":
+        names.add(common.parent.name)
     for root in roots:
         for manifest in sorted(MANIFEST_NAMES):
             path = root / manifest

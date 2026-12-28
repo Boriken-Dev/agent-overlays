@@ -616,6 +616,20 @@ class OwnName(Base):
         self.assertEqual(sorted(leak_check.own_names(crate)),
                          ["a-b-c", "a_b-c", "a_b_c", "crate"])
 
+    def test_a_linked_worktree_has_the_main_checkouts_name(self) -> None:
+        """The folder a worktree is in says nothing about the repository, whose name prefixes what it exports."""
+        main = self.repo((".gitignore", NOTES + "/\n"),
+                         ("src/lib.rs", "fn crate_queue_order() {}\n// calls queue_order\n"))
+        git(main, "add", ".")
+        git(main, "commit", "-qm", "init")
+        write(main / NOTES / "plans/completed/queue_order.md", "# Queue order\n")
+        tree = self.root / "tree"
+        git(main, "worktree", "add", "-q", "--detach", str(tree))
+        self.assertEqual(leak_check.own_names(tree), ["crate", "tree"])
+        for checkout in (main, tree):
+            code, out = run(str(checkout), "--gate")
+            self.assertEqual(code, leak_check.EXIT_OK, out)
+
 
 class ManifestExclusion(Base):
     def test_an_exclusion_entry_in_a_manifest_is_not_a_hit(self) -> None:

@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - engineering: `gate` says when it reads the main checkout's `.agents/agent-tools.toml`, and record providers read it from there too.
 - engineering: `gate wsl` makes cargo rebuild what changed since the last build in the kept target.
 - engineering: `leak-check` reads plan names from status folders, and from the main checkout in a linked worktree.
+- engineering: `leak-check` knows the repository's name in a linked worktree, whatever the worktree's folder is called.
 - engineering: `leak-check` no longer matches a longer phase number against a shorter allowed one.
 - private-sync: `private-sync sync` pulls and pushes the branch checked out in the folder it is given, and undoes a pull that conflicts: nothing is committed and it exits 1.
 - private-sync: the `session-start` hook undoes a pull that conflicts, links from the local copy and still exits 0.
