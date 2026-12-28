@@ -136,14 +136,22 @@ def test_the_mirror_loads_the_engineering_overlays_scanner() -> None:
 
 def test_the_commit_identity_is_the_machines_and_required(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     mirror = load_mirror()
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "none"))
+    # An empty configuration of the test's own: HOME too (a git that ignores GIT_CONFIG_GLOBAL), no
+    # repository around the working folder, and nothing handed down in the environment.
+    config = tmp_path / ".gitconfig"
+    config.write_text("")
+    monkeypatch.chdir(tmp_path)
+    for name in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    for name in ("GIT_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
+        monkeypatch.delenv(name, raising=False)
     with pytest.raises(SystemExit) as stopped:
         mirror.commit_identity()
     assert "user.name" in str(stopped.value)
-    config = tmp_path / "gitconfig"
     config.write_text("[user]\n\tname = Someone\n\temail = someone@example.test\n")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
     assert mirror.commit_identity() == ["-c", "user.name=Someone", "-c", "user.email=someone@example.test"]
 
 
