@@ -561,7 +561,15 @@ class Slot:
             every: float = DEFAULT_EVERY, settle: float = DEFAULT_SETTLE, poll: float = DEFAULT_POLL,
             popen: Callable[..., subprocess.Popen] = subprocess.Popen, **popen_kwargs: Any) -> int:
         """Run `command` once there is room for it; its exit code. With no command, only wait for room (which two
-        callers can both see free at once). 1 when no slot frees; 127 when the command is not found."""
+        callers can both see free at once). 1 when no slot frees; 127, without queueing, when the command is not
+        found."""
+        program = None
+        if command:
+            # A bare name like `flutter` or `dart` is a .bat on Windows, which CreateProcess finds only by full path.
+            program = shutil.which(command[0])
+            if program is None:
+                self.say("not found: %s" % command[0])
+                return EXIT_NOT_STARTED
         try:
             builds = self.acquire(limit=limit, command=bool(command), max_wait=max_wait, every=every)
         except SlotTimeout as timeout:
@@ -574,11 +582,6 @@ class Slot:
         if not command:
             return 0
         try:
-            # A bare name like `flutter` or `dart` is a .bat on Windows, which CreateProcess finds only by full path.
-            program = shutil.which(command[0])
-            if program is None:
-                self.say("not found: %s" % command[0])
-                return EXIT_NOT_STARTED
             child = popen([program] + command[1:], **popen_kwargs)
             finished = threading.Event()
             watcher = threading.Thread(target=self.settle, args=(len(builds), finished),

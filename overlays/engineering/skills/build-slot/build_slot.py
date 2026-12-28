@@ -29,8 +29,8 @@ the check until the new build shows in the process count or `--settle` seconds p
 the same room. A gate whose holder has exited is taken over. Nothing else is ever stopped.
 
 The command's exit code is returned and only its output goes to stdout: this command's own lines go to stderr.
-Exit 1, running nothing, when there is no room within `--max-wait` (it prints what runs and what is short); 127 when the
-command cannot be found. The state files are the ones earlier `build_slot.py` scripts wrote, so old and new
+Exit 1, running nothing, when there is no room within `--max-wait` (it prints what runs and what is short); 127, at once
+and without queueing, when the command cannot be found. The state files are the ones earlier `build_slot.py` scripts wrote, so old and new
 callers share one limit and one gate.
 """
 

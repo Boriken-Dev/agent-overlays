@@ -201,6 +201,13 @@ def test_a_missing_command_is_127_and_frees_the_gate(slot_dir):
     assert not (slot_dir / "gate").exists()
 
 
+def test_a_missing_command_ends_at_once_without_joining_the_queue(slot_dir):
+    slot, messages = make_slot(["cargo test"], dir=slot_dir, limit=1)
+    assert slot.run(["no-such-command-xyz"], max_wait=0) == 127
+    assert messages == ["not found: no-such-command-xyz"]
+    assert not (slot_dir / "queue").exists()
+
+
 def test_no_free_slot_is_exit_1_naming_who_holds_them(slot_dir):
     slot, messages = make_slot(["windows cargo: cargo test", "wsl d cargo: x"], dir=slot_dir, limit=2)
     assert slot.run([sys.executable, "-c", "pass"], max_wait=0, every=0.05) == 1

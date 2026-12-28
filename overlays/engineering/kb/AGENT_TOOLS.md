@@ -111,7 +111,7 @@ With no command it only waits for room.
   `--settle` seconds (default 20) pass, so two callers never take the same room. A gate whose holder exited is taken
   over. Nothing is ever stopped.
 - The command's exit code is returned; only its output goes to stdout. Exit 1: no room within `--max-wait` (default
-  7200), with what runs and what is short; 127: command not found.
+  7200), with what runs and what is short; 127: command not found, said at once, without queueing.
 - The state files are those of earlier `build_slot.py` scripts, so old and new callers share one limit and one gate and
   may run at the same time.
 
