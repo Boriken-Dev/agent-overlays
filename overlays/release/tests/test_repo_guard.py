@@ -5,10 +5,14 @@ the verdict the test asks for, and the host of `ci` is a fake."""
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import importlib.util
+import io
 import os
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -227,7 +231,7 @@ def test_push_to_another_branch_and_remote_name(world, tmp_path):
 # --- deps ---------------------------------------------------------------------------------------------------
 
 BUILD_STUB = '''\
-import subprocess, sys
+import os, subprocess, sys
 from pathlib import Path
 args = sys.argv[1:]
 root = Path(args[args.index("--root") + 1])
@@ -239,6 +243,8 @@ def git(cwd, *a):
 if rest[:2] == ["deps", "path"]:
     print(deps)
 elif rest[:2] == ["deps", "refresh"]:
+    if os.environ.get("REFRESH_FAILS"):
+        sys.exit("deps-checkout is not on a branch")
     git(deps, "checkout", "-q", "-B", "deps")
     (deps / "crates.txt").write_text(Path(root, "Cargo.lock").read_text())
     git(deps, "add", "-A")
@@ -299,6 +305,121 @@ def test_an_unrelated_change_does_not_touch_deps(world, tmp_path, capsys):
     commit_file(work, "b.txt", "feat: b")
     assert main("push", "-C", work) == 0
     assert "deps: no lock file changed" in capsys.readouterr().out
+
+
+# --- deps through the real build.py -------------------------------------------------------------------------
+
+APP_LOCK = 'version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\n'
+
+
+def real_lock(*, edge: bool = False) -> str:
+    """APP_LOCK and the one registry crate the file mirror holds, with or without `app` depending on it."""
+    edges = 'dependencies = ["dep"]\n' if edge else ""
+    return (f'{APP_LOCK}{edges}\n[[package]]\nname = "dep"\nversion = "1.2.3"\n'
+            f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{CRATE_SHA}"\n')
+
+
+def crate_bytes() -> bytes:
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as tar:
+        for path, body in (("Cargo.toml", b'[package]\nname = "dep"\n'), ("src/lib.rs", b"")):
+            info = tarfile.TarInfo(f"dep-1.2.3/{path}")
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+    return gzip.compress(out.getvalue(), mtime=0)
+
+
+CRATE = crate_bytes()
+CRATE_SHA = hashlib.sha256(CRATE).hexdigest()
+
+
+def build_py(root, *args):
+    tool = OVERLAY / "repo" / "tools" / "build.py"
+    subprocess.run([sys.executable, str(tool), "--root", str(root), *args], check=True, capture_output=True)
+
+
+def commit_tree(work, message):
+    git(work, "add", "-A", "-f")
+    git(work, "-c", f"user.name={NAME}", "-c", f"user.email={EMAIL}", "-c", "commit.gpgsign=false", "commit", "-q", "-m", message)
+
+
+@pytest.fixture
+def real_deps(world, tmp_path, monkeypatch):
+    """A repository whose published deps branch covers its lock, with no deps worktree and no local deps branch."""
+    work, bare = world
+    for key, value in {"GIT_AUTHOR_NAME": NAME, "GIT_AUTHOR_EMAIL": EMAIL, "GIT_COMMITTER_NAME": NAME,
+                       "GIT_COMMITTER_EMAIL": EMAIL, "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.autocrlf",
+                       "GIT_CONFIG_VALUE_0": "false", "GIT_CONFIG_KEY_1": "commit.gpgsign",
+                       "GIT_CONFIG_VALUE_1": "false"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("BUILD_DEPS", raising=False)
+    mirror = tmp_path / "crates-mirror"
+    mirror.mkdir()
+    (mirror / "dep-1.2.3.crate").write_bytes(CRATE)
+    monkeypatch.setenv("BUILD_CRATES_URL", mirror.as_uri() + "/{name}-{version}.crate")
+
+    def publish(lock, cfg="[deps]\n"):
+        (work / "tools").mkdir(exist_ok=True)
+        (work / "tools" / "build.cfg").write_text(cfg, encoding="utf-8", newline="")
+        (work / "Cargo.lock").write_text(lock, encoding="utf-8", newline="")
+        commit_tree(work, "chore: deps configuration")
+        build_py(work, "deps", "init")
+        build_py(work, "deps", "refresh")
+        checkout = tmp_path / "work-deps"
+        git(work, "push", "-q", "origin", "main", "deps")
+        git(work, "worktree", "remove", "--force", str(checkout))
+        git(work, "branch", "-q", "-D", "deps")
+        return checkout
+
+    return work, bare, publish
+
+
+def change_lock(work, lock):
+    (work / "Cargo.lock").write_text(lock, encoding="utf-8", newline="")
+    commit_tree(work, "chore: lock")
+
+
+def test_push_with_no_deps_folder_refreshes_on_the_deps_branch(real_deps, capsys):
+    work, bare, publish = real_deps
+    checkout = publish(APP_LOCK)
+    change_lock(work, real_lock(edge=True))
+    assert main("push", "-C", work) == 0, capsys.readouterr()
+    assert git(checkout, "rev-parse", "--abbrev-ref", "HEAD") == "deps"
+    assert git(bare, "rev-parse", "deps") == git(checkout, "rev-parse", "HEAD")
+    assert "dep-1.2.3/Cargo.toml" in git(bare, "ls-tree", "-r", "--name-only", "deps", "crates")
+    assert remote_main(bare) == git(work, "rev-parse", "HEAD")
+
+
+def test_a_refused_refresh_after_main_says_what_was_pushed_and_what_was_not(world, tmp_path, capsys, monkeypatch):
+    work, bare, _ = deps_world(world, tmp_path)
+    monkeypatch.setenv("REFRESH_FAILS", "1")
+    tip = commit_file(work, "Cargo.lock", "chore: lock")
+    assert main("push", "-C", work) == 1
+    err = capsys.readouterr().err
+    assert "refused: " in err
+    assert f"pushed: main {tip[:8]}; not pushed: deps" in err
+    assert remote_main(bare) == tip
+
+
+def test_a_refused_pin_commit_says_deps_went_and_main_did_not(world, tmp_path, capsys):
+    work, bare, _ = deps_world(world, tmp_path)
+    refuse = "import pathlib, sys; sys.exit(3 if pathlib.Path('pin.txt').exists() else 0)"
+    project_file(work, f"[repo_guard]\npre_push = [[\"{Path(sys.executable).as_posix()}\", \"-c\", \"{refuse}\"]]\n")
+    commit_tree(work, "chore: pre_push")
+    tip = commit_file(work, "Cargo.lock", "chore: lock")
+    assert main("push", "-C", work) == 1
+    err = capsys.readouterr().err
+    deps = git(bare, "rev-parse", "deps")
+    assert f"pushed: main {tip[:8]}, deps {deps[:8]}; not pushed: main (1 commit above origin/main)" in err
+    assert remote_main(bare) == tip
+
+
+def test_a_refusal_before_any_push_reports_nothing_pushed(world, capsys, monkeypatch):
+    work, _ = world
+    commit_file(work, "b.txt", "feat: b")
+    monkeypatch.setenv("LEAK_VERDICT", "FAIL (1 hits)")
+    assert main("push", "-C", work) == 1
+    assert "pushed:" not in capsys.readouterr().err
 
 
 # --- ci -----------------------------------------------------------------------------------------------------

@@ -14,6 +14,8 @@ HEAD fast-forwards REMOTE/MAIN, the engineering overlay's `leak-check` script, t
 `pre_push` command; then pushes `HEAD:MAIN` and fast-forwards the `checkout` when one is set. When
 `tools/build.cfg` has a `[deps]` table and a lock file it names changed, `deps` follows.
 
+A `push` refused after something went out exits 1 and ends with `pushed: ...; not pushed: ...`.
+
 `push --branch NAME` pushes HEAD to NAME instead (a deps branch a repository fills itself), with the same checks
 and the same fast-forward rule against REMOTE/NAME; a new branch has every commit not yet on the remote checked.
 
@@ -114,6 +116,8 @@ class Guard:
         self.config = at.load(self.repo)
         self.main = self.config.get("repo_guard", "main", DEFAULT_MAIN)
         self.remote = self.config.get("repo_guard", "remote", DEFAULT_REMOTE)
+        self.pushed: list[str] = []  # "BRANCH SHA" for each push that went out
+        self.owed_deps: str | None = None  # the deps branch this run still has to publish
 
     @property
     def identity(self) -> tuple[str, str]:
@@ -357,8 +361,24 @@ def cmd_push(args: argparse.Namespace) -> None:
     guard.identity  # a missing identity is reported before anything runs
     if args.branch and args.branch != guard.main:
         push_branch(guard, args.branch)
-    else:
+        return
+    try:
         push_main(guard, deps=not args.no_deps)
+    except Refused as error:
+        if not guard.pushed:
+            raise
+        raise Refused(f"{error}\n{push_report(guard)}") from None
+
+
+def push_report(guard: Guard) -> str:
+    """What a push that was refused part way had published, and what it had not."""
+    left = [guard.owed_deps] if guard.owed_deps else []
+    upstream = f"{guard.remote}/{guard.main}"
+    ahead = run(["git", "-C", guard.repo, "rev-list", "--count", f"{upstream}..HEAD"], check=False, capture=True)
+    count = int(ahead.stdout.strip() or 0) if ahead.returncode == 0 else 0
+    if count:
+        left.append(f"{guard.main} ({count} commit{'s' if count > 1 else ''} above {upstream})")
+    return f"pushed: {', '.join(guard.pushed)}; not pushed: {', '.join(left) or 'nothing'}"
 
 
 def check_push(guard: Guard, upstream: str, before: str | None, head: str) -> None:
@@ -408,15 +428,17 @@ def push_main(guard: Guard, deps: bool) -> None:
         print(f"nothing to push: {main} is {git(repo, 'log', '--oneline', '-1', upstream)}")
     else:
         run(["git", "-C", repo, "push", remote, f"HEAD:{main}"])
+        guard.pushed.append(f"{main} {head[:8]}")
         git(repo, "fetch", "-q", remote)
         print(f"{main}:", git(repo, "log", "--oneline", "-1", upstream))
+    locks = guard.deps_locks() if deps else []
+    changed = bool(locks and head != before and git(repo, "diff", "--name-only", before, head, "--", *locks))
+    if changed:
+        guard.owed_deps = guard.deps_branch()
     fast_forward_checkout(guard)
-    locks = guard.deps_locks()
-    if not (deps and locks):
-        return
-    if head != before and git(repo, "diff", "--name-only", before, head, "--", *locks):
+    if changed:
         refresh_deps(guard)
-    else:
+    elif locks:
         print("deps: no lock file changed")
 
 
@@ -439,10 +461,13 @@ def refresh_deps(guard: Guard) -> None:
     deps_after = git(deps, "rev-parse", "HEAD")
     if (main_before, deps_before) == (main_after, deps_after):
         print("deps: already current")
+        guard.owed_deps = None
         return
     blob_scan(guard, "--tree", deps)
     branch = guard.deps_branch()
     run(["git", "-C", deps, "push", remote, f"HEAD:{branch}"])
+    guard.pushed.append(f"{branch} {deps_after[:8]}")
+    guard.owed_deps = None
     if main_after != main_before:
         push_main(guard, deps=False)
     sha = git(deps, "rev-parse", "--short=8", "HEAD")

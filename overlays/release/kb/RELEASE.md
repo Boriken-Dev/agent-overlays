@@ -93,7 +93,8 @@ repo-guard watch  [-C DIR] [--timeout S] [--find-timeout S] [--every S] [REF]
   `$ENGINEERING_OVERLAY_ROOT/kb/AGENT_TOOLS.md`); then pushes `HEAD:MAIN` and fast-forwards `[repo_guard] checkout` when set. When `tools/build.cfg` has a `[deps]`
   table and a file it names changed, `deps` follows. The files are each `[[deps.vendor]]` `lock` (`[deps] cargo_lock` when
   no vendor is listed), the `[sdk] lock` (default `tools/sdk.lock`) when a vendor is an `item`, `[deps.pub] lock`, each
-  `[[deps.tree]]` `pin` and `[deps.cdn] index`. With nothing to push it still runs the checks.
+  `[[deps.tree]]` `pin` and `[deps.cdn] index`. With nothing to push it still runs the checks. A `push` refused after
+  something went out exits 1 and ends with `pushed: BRANCH SHA, ...; not pushed: ...`.
 - `push --branch NAME` pushes HEAD to `NAME` instead, with the same checks and fast-forward rule against `REMOTE/NAME` (a
   new branch has every commit not yet on the remote checked): a deps branch of a repository without `tools/build.py`.
 - `deps` runs `tools/build.py deps refresh`, scans the deps checkout, pushes the deps branch and then main, and appends a line to

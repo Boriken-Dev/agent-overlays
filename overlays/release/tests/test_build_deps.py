@@ -959,26 +959,100 @@ def test_init_makes_an_orphan_branch_with_readme_and_attributes(build, main_repo
     assert "exists" in capsys.readouterr().err
 
 
-def test_path_adds_a_detached_worktree_of_the_remote_branch_and_leaves_a_branch_one_alone(build, main_repo, tmp_path, capsys):
-    root, _, _ = main_repo
-    build.main(["--root", str(root), "deps", "init"])
-    deps = tmp_path / "main-deps"
-    capsys.readouterr()
-    assert build.main(["--root", str(root), "deps", "path"]) == 0
-    assert Path(capsys.readouterr().out.strip()).resolve() == deps.resolve()
-    assert git(deps, "rev-parse", "--abbrev-ref", "HEAD") == "deps", "a worktree on a branch stays there"
-    origin = init_repo(tmp_path / "origin.git")
+def published_deps(build, root: Path, tmp_path: Path, capsys) -> None:
+    """A deps branch on `origin`, with no local branch and no worktree."""
+    assert build.main(["--root", str(root), "deps", "init"]) == 0
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
     git(root, "remote", "add", "origin", str(origin))
     git(root, "push", "-q", "origin", "deps")
     git(root, "fetch", "-q", "origin")
-    git(root, "worktree", "remove", "--force", str(deps))
+    git(root, "worktree", "remove", "--force", str(tmp_path / "main-deps"))
     git(root, "branch", "-D", "deps")
+    capsys.readouterr()
+
+
+def deps_path(build, root: Path, capsys) -> Path:
     assert build.main(["--root", str(root), "deps", "path"]) == 0
-    assert Path(capsys.readouterr().out.strip()).resolve() == deps.resolve()
-    assert git(deps, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD", "added detached"
+    return Path(capsys.readouterr().out.strip()).resolve()
+
+
+def commit_on(root: Path, parent: str, message: str) -> str:
+    """A commit on top of `parent` that no branch names, with the parent's tree."""
+    return git(root, "commit-tree", f"{parent}^{{tree}}", "-p", parent, "-m", message)
+
+
+def publish_newer_deps(root: Path) -> str:
+    newer = commit_on(root, git(root, "rev-parse", "origin/deps"), "newer")
+    git(root, "push", "-q", "origin", f"{newer}:refs/heads/deps")
+    git(root, "fetch", "-q", "origin")
+    return newer
+
+
+def test_path_adds_a_missing_worktree_on_the_deps_branch_tracking_origin(build, main_repo, tmp_path, capsys):
+    root, _, _ = main_repo
+    published_deps(build, root, tmp_path, capsys)
+    deps = tmp_path / "main-deps"
+    assert deps_path(build, root, capsys) == deps.resolve()
+    assert git(deps, "rev-parse", "--abbrev-ref", "HEAD") == "deps"
+    assert git(deps, "rev-parse", "--abbrev-ref", "deps@{upstream}") == "origin/deps"
     assert git(deps, "rev-parse", "HEAD") == git(root, "rev-parse", "origin/deps")
+    (deps / "Containerfile").write_bytes(("ARG DEPS_REF=" + "1" * 40 + "\n").encode())  # what main_repo repins
+    git(deps, "add", "Containerfile")
+    git(deps, "commit", "-q", "-m", "chore: Containerfile")
+    assert build.main(["--root", str(root), "deps", "refresh"]) == 0
+
+
+def test_a_local_deps_branch_is_fast_forwarded_and_never_loses_commits(build, main_repo, tmp_path, capsys):
+    root, _, _ = main_repo
+    published_deps(build, root, tmp_path, capsys)
+    old = git(root, "rev-parse", "origin/deps")
+    newer = publish_newer_deps(root)
+    git(root, "branch", "deps", old)
+    deps = deps_path(build, root, capsys)
+    assert git(deps, "rev-parse", "deps") == newer, "behind: fast-forwarded"
+    git(root, "worktree", "remove", "--force", str(deps))
+    mine = commit_on(root, old, "mine")
+    git(root, "branch", "-f", "deps", mine)
+    deps = deps_path(build, root, capsys)
+    assert git(deps, "rev-parse", "--abbrev-ref", "HEAD") == "deps"
+    assert git(deps, "rev-parse", "HEAD") == mine, "diverged: the local commits stay"
+
+
+def test_a_worktree_on_the_deps_branch_follows_origin_and_a_detached_one_stays_detached(build, main_repo, tmp_path, capsys):
+    root, _, _ = main_repo
+    published_deps(build, root, tmp_path, capsys)
+    deps = deps_path(build, root, capsys)
+    newer = publish_newer_deps(root)
+    assert deps_path(build, root, capsys) == deps
+    assert git(deps, "rev-parse", "HEAD") == newer
+    git(deps, "checkout", "-q", "--detach", "HEAD~1")
+    assert deps_path(build, root, capsys) == deps
+    assert git(deps, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+    assert git(deps, "rev-parse", "HEAD") == newer
     assert build.main(["--root", str(root), "deps", "refresh"]) == 1
     assert "is not on a branch" in capsys.readouterr().err
+
+
+def test_path_uses_the_worktree_that_has_the_deps_branch(build, main_repo, tmp_path, capsys):
+    root, _, _ = main_repo
+    published_deps(build, root, tmp_path, capsys)
+    elsewhere = tmp_path / "elsewhere"
+    git(root, "worktree", "add", "-q", "-b", "deps", str(elsewhere), "origin/deps")
+    assert deps_path(build, root, capsys) == elsewhere.resolve()
+    assert not (tmp_path / "main-deps").exists()
+
+
+@pytest.mark.parametrize("command", ["path", "init"])
+def test_a_linked_worktree_uses_the_deps_folder_of_the_main_checkout(build, main_repo, tmp_path, capsys, command):
+    root, _, _ = main_repo
+    if command == "path":
+        published_deps(build, root, tmp_path, capsys)
+    linked = tmp_path / "linked"
+    git(root, "worktree", "add", "-q", "-b", "topic", str(linked))
+    assert build.main(["--root", str(linked), "deps", command]) == 0
+    assert (tmp_path / "main-deps" / "README.md").is_file()
+    assert not (tmp_path / "linked-deps").exists()
 
 
 def test_path_without_a_branch_says_how_to_get_one(build, main_repo, capsys):

@@ -1457,7 +1457,7 @@ SCHEMA["deps"] = Key(
                 "bin": Key("str", "", "The binary an `item` installs; empty: the row's name."),
             },
         ),
-        "checkout": Key("str", "", "Where the deps branch is checked out; the environment variables of checkout_env and BUILD_DEPS win. Empty: a detached worktree beside the repository, named REPO-deps."),
+        "checkout": Key("str", "", "Where the deps branch is checked out; the environment variables of checkout_env and BUILD_DEPS win. Empty: a worktree on the deps branch, named REPO-deps beside the main checkout."),
         "checkout_env": Key("strs", [], "Environment variables read, in order, before BUILD_DEPS: the first one that is set names the deps checkout (for a repository whose scripts already use another name)."),
         "allow": Key("strs", [], "Files a scan lets through, as GLOB:KIND (for example cdn/www.gstatic.com/flutter-canvaskit/*:wasm)."),
         "jobs": Key("int", 8, "Packages fetched at once."),
@@ -1487,11 +1487,54 @@ def short(commit: str) -> str:
     return commit[:8]
 
 
+def main_checkout(root: Path) -> Path:
+    """The main checkout of the repository when `root` is a linked worktree of it, else `root`."""
+    if not git_ok("rev-parse", "--git-dir", cwd=root):
+        return root
+    own, common, top = run_git("rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel", cwd=root).splitlines()
+    own_dir, common_dir = (root / own).resolve(), (root / common).resolve()
+    # A common directory not named .git (a submodule, a bare repository) has no main checkout to go by.
+    if own_dir == common_dir or common_dir.name != ".git" or Path(top).resolve() != root.resolve():
+        return root
+    return common_dir.parent
+
+
+def default_deps(root: Path) -> Path:
+    main = main_checkout(root)
+    return main.with_name(main.name + "-deps")
+
+
+def branch_worktree(root: Path, branch: str) -> Path | None:
+    """The worktree that has `branch` checked out."""
+    path = None
+    for line in run_git("worktree", "list", "--porcelain", cwd=root).splitlines():
+        if line.startswith("worktree "):
+            path = Path(line.removeprefix("worktree "))
+        elif line == f"branch refs/heads/{branch}" and path and path.is_dir():
+            return path
+    return None
+
+
+def track_branch(root: Path, branch: str) -> None:
+    """A local `branch` tracking origin's: made or fast-forwarded, and left as it is when it has commits of its own."""
+    remote = f"refs/remotes/origin/{branch}"
+    if not git_ok("rev-parse", "--verify", "-q", remote, cwd=root):
+        return
+    if not git_ok("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=root):
+        run_git("branch", "--no-track", branch, remote, cwd=root)
+    elif git_ok("merge-base", "--is-ancestor", f"refs/heads/{branch}", remote, cwd=root):
+        run_git("branch", "-f", branch, remote, cwd=root)
+    if not git_ok("config", "--get", f"branch.{branch}.merge", cwd=root):
+        # A clone whose refspec does not cover the branch cannot track it; the branch serves without.
+        git_ok("branch", f"--set-upstream-to=origin/{branch}", branch, cwd=root)
+
+
 def find_deps(ctx: Ctx, given: Path | None = None) -> Path:
     """The deps checkout: --deps, the `[deps] checkout_env` variables, $BUILD_DEPS, `[deps] checkout`, else a worktree beside the repository.
 
-    The worktree is added detached at origin/deps (or deps) when missing, and moved to that
-    branch's tip when it is detached; one on a branch is its owner's and is left alone.
+    That worktree is REPO-deps beside the main checkout. When it is missing, the worktree that has
+    the deps branch is used, else REPO-deps is added on a local deps branch. A checkout on that branch
+    is fast-forwarded to origin's; a detached one is moved to origin/deps (or deps).
     """
     if given is not None:
         return given.resolve()
@@ -1505,12 +1548,19 @@ def find_deps(ctx: Ctx, given: Path | None = None) -> Path:
     ref = next((r for r in (f"origin/{cfg.branch}", cfg.branch) if git_ok("rev-parse", "--verify", "-q", r, cwd=ctx.root)), None)
     if ref is None:
         raise Problem(f"no deps checkout: pass --deps, set BUILD_DEPS or [deps] checkout, or fetch the branch (git fetch origin {cfg.branch})")
-    path = ctx.root.with_name(ctx.root.name + "-deps")
-    if path.is_dir():
-        if not git_ok("symbolic-ref", "-q", "HEAD", cwd=path):
-            run_git("checkout", "-q", "--detach", ref, cwd=path)
-    else:
-        run_git("worktree", "add", "--detach", str(path), ref, cwd=ctx.root)
+    path = default_deps(ctx.root)
+    if not path.is_dir():
+        held = branch_worktree(ctx.root, cfg.branch)
+        if held is None:
+            track_branch(ctx.root, cfg.branch)
+            run_git("worktree", "add", str(path), cfg.branch, cwd=ctx.root)
+            return path
+        path = held
+    if not git_ok("symbolic-ref", "-q", "HEAD", cwd=path):
+        run_git("checkout", "-q", "--detach", ref, cwd=path)
+    elif run_git("symbolic-ref", "HEAD", cwd=path) == f"refs/heads/{cfg.branch}":
+        # git keeps local commits and changes: a merge that would lose them does not happen.
+        git_ok("merge", "-q", "--ff-only", f"refs/remotes/origin/{cfg.branch}", cwd=path)
     return path
 
 
@@ -2123,7 +2173,7 @@ as text.
 
 def deps_init(ctx: Ctx, args: argparse.Namespace) -> int:
     cfg = ctx.cfg.deps
-    path = (args.path or ctx.root.with_name(ctx.root.name + "-deps")).resolve()
+    path = (args.path or default_deps(ctx.root)).resolve()
     if path.exists() and any(path.iterdir()):
         raise Problem(f"{path} exists and is not empty")
     if any(git_ok("rev-parse", "--verify", "-q", f"{prefix}{cfg.branch}", cwd=ctx.root) for prefix in ("", "origin/")):
@@ -2294,14 +2344,14 @@ def add_deps(sub: argparse._SubParsersAction) -> None:
     use.set_defaults(run=deps_use)
     refresh = commands.add_parser("refresh", parents=[common, pub_cache], help="sync, commit on the deps branch, repin, then pin the commit on main")
     refresh.set_defaults(run=deps_refresh)
-    where = commands.add_parser("path", parents=[common], help="print the deps checkout, adding the worktree when it is missing")
+    where = commands.add_parser("path", parents=[common], help="print the deps checkout; when missing, reuse or add a worktree on the deps branch")
     where.set_defaults(run=deps_path)
     pinning = commands.add_parser("tree-pin", help="point a [[deps.tree]] pin file at a commit: fetch it and write its commit and every file's SHA-256")
     pinning.add_argument("name", help="the [[deps.tree]] name")
     pinning.add_argument("commit", help="a 40-hex commit of the tree's repository (a branch would float)")
     pinning.set_defaults(run=deps_tree_pin)
     init = commands.add_parser("init", help="make the orphan deps branch in a new worktree")
-    init.add_argument("--path", type=Path, metavar="DIR", help="the worktree (default: REPO-deps beside the repository)")
+    init.add_argument("--path", type=Path, metavar="DIR", help="the worktree (default: REPO-deps beside the main checkout)")
     init.set_defaults(run=deps_init)
 
 

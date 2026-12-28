@@ -90,9 +90,12 @@ commit and the SHA-256 of `Cargo.lock`, and the checks read it.
   `--repo-config` also writes `.cargo/config.toml`, `--json` prints the result for a script (one vendor: the first, or
   `--vendor`).
 - The checkout is found by `--deps`, then the variables `[deps] checkout_env` lists in order (the first that is set; for a
-  repository whose scripts, build scripts and gates already read another name), `$BUILD_DEPS`, `[deps] checkout`, else a
-  detached worktree `../REPO-deps` of `origin/deps` that `deps path` adds when it is missing. Every command that needs the
-  checkout (`deps`, `offline`, `sdk install --deps`) finds it this way. `deps refresh` needs the worktree on the branch (`deps init`).
+  repository whose scripts, build scripts and gates already read another name), `$BUILD_DEPS`, `[deps] checkout`, else the
+  worktree `REPO-deps` beside the main checkout (also from a linked worktree). When that folder is missing, `deps path` takes
+  the worktree that has the deps branch checked out, else adds `REPO-deps` on a local `deps` branch that tracks `origin/deps`,
+  made or fast-forwarded; a branch with commits of its own is left as it is. A checkout on that branch is fast-forwarded to
+  `origin/deps` when git can do it without losing anything, and a detached one is moved to its tip. Every command that needs
+  the checkout (`deps`, `offline`, `sdk install --deps`) finds it this way. `deps refresh` needs it on a branch.
 - A mirror of crates.io is `[deps] crates_url` or `$BUILD_CRATES_URL`.
 - `scan [REF...|--all-refs|--tree DIR]` prints what is refused and `PASS|FAIL: N flagged, M paths scanned`. It is strict: a
   file that is not text or a known image or font is flagged, including `wasm`, `pdf`, `sqlite` and unrecognised binaries.
