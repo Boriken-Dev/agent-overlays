@@ -130,7 +130,8 @@ lock of a holder that is no longer running), runs each step through
 `summarize-run` (and `build-slot` when `slot = true`), prints `PASS name`, `FAIL name` or `SKIP name`, checks the
 `restore` files out again and releases the lock. A step with `when` runs only when a changed path against `REMOTE/MAIN`
 matches one of its globs (every step runs when that ref does not exist). Each step's log and verdict are in `--out`
-(default `gate_NAME` under the temporary directory). A run first removes the verdicts and logs an earlier one left
+(default `gate_NAME` under the temporary directory), which `gate run` names on stderr when it starts and makes again,
+parents included, before writing to it if a clean-up removed it. A run first removes the verdicts and logs an earlier one left
 there for the steps it is about to run (`gate wsl`: `wsl.verdict` and the `wsl_*.log` of its steps), before it waits for
 the lock, so a file that is there is this run's. Exit 1 when a step failed.
 

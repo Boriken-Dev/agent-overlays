@@ -262,6 +262,49 @@ def test_gate_lock_runs_a_command_under_the_lock(tmp_path, repo):
     assert command() == 5 and not lock.exists()
 
 
+# --- a log folder that a clean-up removed -----------------------------------------------------------------------
+
+
+def test_a_log_folder_removed_while_the_gate_runs_is_made_again(repo, tmp_path, capsys):
+    (repo / "src" / "b.txt").write_text("b\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "feat: b")
+    out = tmp_path / "swept" / "out"
+    remove = f"import shutil; shutil.rmtree({str(out.parent)!r})"
+    mapped = py_step("mapped", "pass", select={"map": [{"match": r"src/(b)\.txt", "test": r"src/\1.txt"}]})
+    mapped["run"] = [*mapped["run"], "{test}"]
+    write_project(repo, [py_step("sweep", remove), mapped, py_step("after", "print('kept')")])
+    ok, lines = run(repo, out)
+    assert ok and lines[:3] == ["PASS sweep", "PASS mapped_b", "PASS after"]
+    assert (out / "after.log").read_text(encoding="utf-8").startswith("kept")
+    assert (out / "after.verdict").is_file() and (out / "mapped.select").is_file()
+    said = capsys.readouterr().err
+    assert f"gate: logs in {out}" in said and f"gate: the log folder was gone; made {out}" in said
+
+
+def test_a_log_folder_removed_while_waiting_for_the_lock_is_made_again(repo, tmp_path):
+    (repo / "src" / "b.txt").write_text("b\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "feat: b")
+    step = py_step("a", "pass", select={"map": [{"match": r"src/(b)\.txt", "test": r"src/\1.txt"}]})
+    step["run"] = [*step["run"], "{test}"]
+    write_project(repo, [step])
+    out = tmp_path / "out"
+    stale(out, "a.verdict")
+    path = tmp_path / "gate.lock"
+    path.mkdir()
+    result = []
+    thread = threading.Thread(target=lambda: result.append(run(repo, out)), daemon=True)
+    thread.start()
+    end = time.monotonic() + 60
+    while (out / "a.verdict").exists() and time.monotonic() < end:  # it has started
+        time.sleep(0.05)
+    shutil.rmtree(out)
+    path.rmdir()
+    thread.join(120)
+    assert result and result[0][0] and (out / "a_b.verdict").is_file() and (out / "a.select").is_file()
+
+
 # --- wsl --------------------------------------------------------------------------------------------------------
 
 

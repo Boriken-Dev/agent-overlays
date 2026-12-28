@@ -219,6 +219,15 @@ def affected_selection(step: dict[str, Any], worktree: Path, changed: list[str] 
     return selection, skips, notes
 
 
+def log_folder(out: Path) -> Path:
+    """`out`, made again with its parents when it is gone: a clean-up of the temporary directory can take it while
+    a run waits or works."""
+    if not out.is_dir():
+        out.mkdir(parents=True, exist_ok=True)
+        _slots._say(f"gate: the log folder was gone; made {out}")
+    return out
+
+
 def plan_affected(step: dict[str, Any], worktree: Path, changed: list[str] | None, *, full: bool,
                   cache: dict[str, Any], out: Path, say: Callable[[str], None], label: str | None = None,
                   config: at.Config | None = None) -> list[dict[str, Any]]:
@@ -236,7 +245,7 @@ def plan_affected(step: dict[str, Any], worktree: Path, changed: list[str] | Non
             reached = selection.full or (bool(selection.packages) if "*" in wait else bool(set(wait) & set(selection.packages)))
             line = f"AFFECTED {label or step['name']}: {'runs' if reached else 'skipped'} (needs {', '.join(wait)})"
             say(line)
-            (out / f"{step['name']}.affected").write_text(line + "\n", encoding="utf-8", newline="")
+            (log_folder(out) / f"{step['name']}.affected").write_text(line + "\n", encoding="utf-8", newline="")
             return [step] if reached else []
         slow = slow_list(step, config)
         if slow is not None:
@@ -262,7 +271,7 @@ def plan_affected(step: dict[str, Any], worktree: Path, changed: list[str] | Non
     lines = aff.report(label or step["name"], selection, notes, args)
     for line in lines:
         say(line)
-    (out / f"{step['name']}.affected").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="")
+    (log_folder(out) / f"{step['name']}.affected").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="")
     return [] if not selection.full and not selection.packages else planned
 
 
@@ -293,7 +302,8 @@ def plan_step(step: dict[str, Any], worktree: Path, config: at.Config, changed: 
             found = _select.expand(step, top, changed or [], slow, why, full=full or changed is None)
         except aff.AffectedError as error:
             raise GateError(f"step {step['name']}: {error}") from error
-        (out / f"{step['name']}.select").write_text("".join(w + "\n" for w in why), encoding="utf-8", newline="")
+        (log_folder(out) / f"{step['name']}.select").write_text("".join(w + "\n" for w in why), encoding="utf-8",
+                                                               newline="")
         if not found:
             say(f"SKIP {name} (no test file is reached)")
         return found
@@ -323,7 +333,15 @@ def summarized(argv: list[str], log: Path, cwd: Path, env: dict[str, str]) -> tu
         os.chdir(cwd)
         os.environ.update(env)
         with contextlib.redirect_stdout(out):
-            code = parse(module.SummarizeRun, ["--output", str(log), "--", *argv])()
+            command = parse(module.SummarizeRun, ["--output", str(log), "--", *argv])
+            write = command._write_log
+
+            def write_log(cmd: list[str], output: str) -> Path:
+                log_folder(log.parent)  # the step may have outlived it
+                return write(cmd, output)
+
+            command._write_log = write_log
+            code = command()
     finally:
         os.chdir(saved_cwd)
         os.environ.clear()
@@ -353,7 +371,7 @@ def run_step(step: dict[str, Any], worktree: Path, out: Path, slot: "_slots.Slot
     cwd = worktree / step["cwd"] if step.get("cwd") else worktree
     env = {key: value.replace("{worktree}", worktree.as_posix()) for key, value in (step.get("env") or {}).items()}
     argv = argv_of(step["run"], worktree)
-    log = out / f"{name}.log"
+    log = log_folder(out) / f"{name}.log"
     held = slot is not None
     finished = threading.Event()
     watcher = None
@@ -373,7 +391,7 @@ def run_step(step: dict[str, Any], worktree: Path, out: Path, slot: "_slots.Slot
         finished.set()
         if watcher is not None:
             watcher.join()
-    (out / f"{name}.verdict").write_text(verdict, encoding="utf-8", newline="")
+    (log_folder(out) / f"{name}.verdict").write_text(verdict, encoding="utf-8", newline="")
     return code == 0
 
 
@@ -450,7 +468,7 @@ def audit_step(worktree: Path, out: Path, say: Callable[[str], None]) -> None:
         since = datetime.date.today() - datetime.timedelta(days=AUDIT_DAYS)
         problems = _audit.audit([project], since)
         if problems:
-            log = out / "audit.verdict"
+            log = log_folder(out) / "audit.verdict"
             log.write_text("".join(p.line() + "\n" for p in problems), encoding="utf-8", newline="\n")
             say(f"WARN audit: {len(problems)} problem(s), see {log}")
     except Exception as error:  # a report must not fail the gate
@@ -473,6 +491,7 @@ def run_gate(worktree: Path, *, only: list[str] | None = None, out: Path | None 
         raise GateError(f"{config.where('gate', 'steps')}: [gate] steps is required")
     out = (out or default_out(worktree))
     out.mkdir(parents=True, exist_ok=True)
+    _slots._say(f"gate: logs in {out}")
     if not plan_only:
         # Before the tree is checked and the lock waited for: a run that is refused or still queued has passed nothing.
         forget_results(out, steps, config.get("gate", "steps"))
