@@ -152,6 +152,30 @@ class PlanHarvest(Base):
         # The verdict line carries it too: a truncated output shows only the end.
         self.assertIn("INCOMPLETE", out.strip().splitlines()[-1])
 
+    def test_complex_status_folder_plans_are_harvested_without_an_index(self) -> None:
+        write(self.root / NOTES / "plans/executing/queue_order/README.md", "# Queue order\n")
+        crate = self.repo(("src/lib.rs", "// clean\n"))
+        code, out = run(str(crate), "--gate")
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        self.assertNotIn("INCOMPLETE", out)
+        write(crate / "src/lib.rs", "// see queue_order\n")
+        code, out = run(str(crate), "--gate")
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertIn("plan basename 'queue_order'", out)
+
+    def test_status_folder_plans_are_found_from_a_linked_worktree(self) -> None:
+        main = self.repo((".gitignore", NOTES + "/\n"), ("src/lib.rs", "// see queue_order\n"))
+        git(main, "add", ".")
+        git(main, "commit", "-qm", "init")
+        write(main / NOTES / "plans/executing/queue_order.md", "# Queue order\n")
+        write(self.root / NOTES / "plans/other_work.md", "x\n")  # a workspace's, above both: not the nearer one
+        tree = self.root / "tree"
+        git(main, "worktree", "add", "-q", "--detach", str(tree))
+        code, out = run(str(tree), "--gate")
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertNotIn("INCOMPLETE", out)
+        self.assertIn("plan basename 'queue_order'", out)
+
 
 class WorkingTree(Base):
     def test_an_untracked_file_is_scanned(self) -> None:

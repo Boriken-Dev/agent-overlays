@@ -66,6 +66,12 @@ path hits.
 The store itself, anything inside it and any checkout of its repository are
 private by design and ship nowhere. Scanning one is exit 3, with the reason.
 
+### Plan names
+
+They are read from the nearest `.agents/plans/` at or above the repository (`--plans` names another), every status folder
+included: a plan file by its name, a `plans/<status>/<name>/README.md` by its folder's. A linked worktree has no
+`.agents/`, so it looks at its main checkout before the folders above itself.
+
 ### Exemptions for one repository
 
 A repository that cites its own private labels on purpose can say so in

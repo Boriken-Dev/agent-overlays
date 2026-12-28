@@ -15,6 +15,11 @@ $AGENTS_PYTHON -I $ENGINEERING_OVERLAY_ROOT/skills/leak-check/leak_check.py --he
 
 When the overlay's `[scripts]` launcher is on `PATH`, invoke `leak-check` directly.
 
+## Plan names
+
+Read from the nearest `.agents/plans/` (a linked worktree: from the main checkout), `<status>/<name>.md` and
+`<status>/<name>/README.md` alike.
+
 ## Public `.agents` convention
 
 A repository that implements the public agent-folder convention (reads `.agents/skills`, `.agents/AGENTS.md`, ...) commits

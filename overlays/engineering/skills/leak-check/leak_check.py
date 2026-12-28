@@ -17,7 +17,8 @@ What it looks for
   "see ...", "per ...", in brackets);
 * the name of every plan (without ``.md`` when it holds a ``_`` or ``-`` and the repository neither has a file
   or directory of that name nor defines it in code) under the nearest private ``plans/`` directory at
-  or above the repository, subdirectories included. A distinctive basename is
+  or above the repository (a linked worktree: its main checkout too), subdirectories included, a plan that is a
+  folder with a `README.md` by the folder's name. A distinctive basename is
   a hit; a single generic word is a warning, since a public document may
   legitimately carry that name;
 * personal markers (user names, home-directory paths, private repository
@@ -443,10 +444,16 @@ def find_plans_dir(start: Path) -> Path | None:
     """The nearest private `plans/` directory at or above `start`.
 
     Upward, because in a workspace of several repositories the plans sit at the
-    workspace root, outside every one of them.
+    workspace root, outside every one of them. A linked worktree, which carries no
+    `.agents/`, looks at its main checkout before the folders above itself.
     """
     here = start.resolve()
-    for candidate in (here, *here.parents):
+    chain = [here, *here.parents]
+    top, common = git_toplevel(here), git_common_dir(here)
+    if top is not None and common is not None and common.name == ".git" and common.parent != top:
+        at = chain.index(top) + 1
+        chain[at:at] = [common.parent, *common.parent.parents]
+    for candidate in chain:
         plans = candidate / ".agents" / "plans"
         if plans.is_dir():
             return plans
@@ -454,15 +461,19 @@ def find_plans_dir(start: Path) -> Path | None:
 
 
 def harvest_plan_names(plans_dir: Path) -> tuple[set[str], set[str]]:
-    """(distinctive, generic) plan names, from every subdirectory. A distinctive name with a `_` or `-` is kept
-    without `.md`, since text often cites a plan that way; any other only with it, being an ordinary word."""
+    """(distinctive, generic) plan names, from every subdirectory: a file's, and a folder's for
+    `<status>/<name>/README.md`. A distinctive name with a `_` or `-` is kept without `.md`, since text often cites a
+    plan that way; any other only with it, being an ordinary word."""
     distinctive: set[str] = set()
     generic: set[str] = set()
     for path in plans_dir.rglob("*.md"):
-        if path.stem.lower() in ("readme", "index"):
+        name = path.stem
+        if name.lower() == "readme" and len(path.relative_to(plans_dir).parts) == 3:
+            name = path.parent.name.removesuffix(".md")
+        if name.lower() in ("readme", "index"):
             continue
-        target = distinctive if DISTINCTIVE_RE.search(path.stem) else generic
-        target.add(path.stem if "_" in path.stem or "-" in path.stem else path.name)
+        target = distinctive if DISTINCTIVE_RE.search(name) else generic
+        target.add(name if "_" in name or "-" in name else name + ".md")
     return distinctive, generic
 
 
