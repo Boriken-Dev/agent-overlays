@@ -188,9 +188,8 @@ def test_a_push_that_raced_another_is_rebased_and_retried(tmp_path, store, monke
     (project / ".agents" / "mine2.md").write_text("m2\n", encoding="utf-8")
     git(project / ".agents", "add", "-A")
     git(project / ".agents", "commit", "-q", "-m", "mine2")
-    res = _link._push_retrying(project / ".agents", ("push", "-u", "origin", "app"),
-                               ("pull", "--rebase", "--autostash", "origin", "app"),
-                               config_args=[], auth_env=None, log=lambda *a: None)
+    res = _link._push(project / ".agents", "app", "origin", "app", config_args=[], auth_env=None,
+                      log=lambda *a: None)
     assert res.returncode == 0, res.stderr
     assert pushed(origin, "app", "theirs.md") and pushed(origin, "app", "mine2.md")
 
@@ -361,5 +360,6 @@ def test_the_overlay_ships_the_background_library_and_the_hook_calls_it():
     assert (ROOT / "lib" / "python" / "_bgsync.py").is_file()
     stop = (ROOT / "hooks" / "private-sync-stop.sh").read_text(encoding="utf-8")
     assert "run_link.py\" turn-end" in stop
+    # The start hook pulls through the library too, whose git calls run without auto-maintenance.
     start = (ROOT / "hooks" / "private-sync-start.sh").read_text(encoding="utf-8")
-    assert "gc.auto=0" in start and "maintenance.auto=false" in start
+    assert "run_link.py\" pull" in start and "git -C" not in start

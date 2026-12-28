@@ -1,5 +1,6 @@
 """Run private-sync's link, sync or background sync from this overlay's own library, by path.
 
+    python -I run_link.py pull AGENTS_DIR
     python -I run_link.py link PROJECT AGENTS_DIR
     python -I run_link.py sync PROJECT AGENTS_DIR MESSAGE
     python -I run_link.py turn-end PROJECT AGENTS_DIR MESSAGE
@@ -27,8 +28,9 @@ def load(name="_link", key="private_sync_link"):
 
 
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("link", "sync", "turn-end", "runner"):
+    if len(argv) < 3 or argv[1] not in ("pull", "link", "sync", "turn-end", "runner"):
         sys.stderr.write("usage: run_link.py link|sync|turn-end PROJECT AGENTS_DIR [MESSAGE]\n"
+                         "       run_link.py pull AGENTS_DIR\n"
                          "       run_link.py runner AGENTS_DIR [--env-file FILE]\n")
         return 2
     mode = argv[1]
@@ -38,6 +40,8 @@ def main(argv):
     if mode == "runner":
         env_file = argv[4] if len(argv) > 4 and argv[3] == "--env-file" else None
         return load("_bgsync", "private_sync_bg").runner(argv[2], link, env_file=env_file)
+    if mode == "pull":
+        return link.pull_store(argv[2], logger=log)
     if len(argv) < 4:
         sys.stderr.write("usage: run_link.py link|sync|turn-end PROJECT AGENTS_DIR [MESSAGE]\n")
         return 2

@@ -129,8 +129,12 @@ class PrivateSync(LoggingArgs, Cli):
         store first (symlinked projects need no copy-back: their .agents is the
         store). If `<agents-dir>/hooks/sync` exists it owns the transport entirely
         and its exit code is returned; use it for rsync, a cloud drive, or anything
-        else. Otherwise a built-in git path runs (`pull --rebase`, commit, push),
-        with `--remote` bootstrapping a fresh repo (`git init` and `origin`). When
+        else. Otherwise a built-in git path runs (`pull --rebase`, commit, push) on the
+        branch checked out in the agents dir (its upstream, else `origin/<branch>`),
+        with `--remote` bootstrapping a fresh repo (`git init` and `origin`). A pull
+        that conflicts is undone, nothing is committed, and the exit code is 1. To
+        sync one project's worktree and nothing else, name it as the agents dir:
+        `private-sync sync --agents-dir <project>/.agents`. When
         `DOTAGENTS_AGENTS_TOKEN` is set the pull and push authenticate against
         github.com with that token, bypassing a hosted runner's rewrite of github
         traffic."""

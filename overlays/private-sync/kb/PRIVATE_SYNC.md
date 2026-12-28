@@ -110,8 +110,18 @@ touch a project directory.
     / `AGENTS_SYNC_MESSAGE`), and its exit code is returned. Use it for rsync, a
     cloud drive, or nothing at all.
   - With no hook, a built-in git path runs as a convenience: `git pull --rebase` /
-    commit / push. `--remote <url>` bootstraps a fresh repo (`git init` + set
+    commit / push, of **the branch checked out** in `--agents-dir`: its upstream, else
+    `origin/<branch>`. A detached HEAD, or a branch the remote does not have, is not pulled, and
+    the output says so. `--remote <url>` bootstraps a fresh repo (`git init` + set
     `origin`) in one command; `--no-pull` / `--no-push` apply to this path only.
+  - **One project's worktree only**: `private-sync sync --agents-dir <project>/.agents` pulls,
+    commits and pushes that project's branch and touches nothing else; its `.gitignore` is left
+    as it is. `private-sync sync --project <project>` does the same and then syncs `~/.agents`.
+  - **A pull that conflicts is undone**: no rebase is left in progress, uncommitted changes are
+    back in the folder, nothing is committed, the output says what to run, and the exit code is 1.
+    A folder where a rebase or a merge is already in progress is left as it is, exit code 1. When a
+    push is rejected and the rebase onto the newer commits conflicts, the sync's commit stays on
+    the local branch.
   - `-m <msg>` / `--dry-run` as expected (`--dry-run` never executes the hook).
 
 ## What the store's repository leaves out
@@ -183,7 +193,9 @@ Cloud containers start from a fresh clone with no `~/.agents`. Two overlay hooks
 in this overlay's `overlay.cfg`, scripts in its `hooks/`) make a cloud session identical to local:
 
 - `session-start` runs `private-sync-start.sh`: clones the private repo to `~/.agents` on first
-  run (or `git pull --rebase` if present), then `private-sync link`s the project.
+  run (or pulls the branch it has checked out, as `sync` does), then `private-sync link`s the project.
+  It never fails the session: when the pull conflicts (it is undone) or cannot run, it says so on
+  standard error, links from the local copy and exits 0.
 - `turn-end` runs `private-sync-stop.sh`: records the request and starts the sync detached, then
   returns in well under a second (see *Background sync*).
 

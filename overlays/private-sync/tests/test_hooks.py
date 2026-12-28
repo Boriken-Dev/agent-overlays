@@ -26,6 +26,10 @@ def _log(text):
     with open(os.environ["LINK_LOG"], "a") as fh:
         fh.write(text + "\\n")
 
+def pull_store(agents, **kw):
+    _log("pull-store %s" % agents)
+    return 0
+
 def link_project(project, agents, **kw):
     _log("link-project %s" % project)
 
@@ -108,7 +112,7 @@ def _run_script(tmp_path, script, payload_cwd, **extra):
 
 @needs_sh
 @pytest.mark.parametrize("script,expect", [
-    ("private-sync-start.sh", ["-C", "link-project"]),
+    ("private-sync-start.sh", ["pull-store", "link-project"]),
     ("private-sync-stop.sh", ["sync-project"]),
 ])
 def test_the_project_is_the_one_the_harness_names(tmp_path, script, expect):

@@ -48,9 +48,9 @@ fi
 
 # 1. Ensure the private repo is present and current.
 if [ -d "$AGENTS_DIR/.git" ]; then
-    # No auto-maintenance in a pull: it repacks a large store for minutes (see _bgsync.py).
-    git -c gc.auto=0 -c maintenance.auto=false -C "$AGENTS_DIR" pull --rebase --autostash --quiet \
-        || echo "private-sync: pull failed (offline?), using local copy" >&2
+    # The library's pull: the branch that is checked out, undone when it cannot be rebased.
+    "$_DG_PY" -I "$_DG_HERE/run_link.py" pull "$AGENTS_DIR" >&2 \
+        || echo "private-sync: pull failed, using the local copy" >&2
 elif [ -n "${AGENTS_REMOTE:-}" ]; then
     echo "private-sync: cloning private agents repo into $AGENTS_DIR" >&2
     git clone --quiet "$AGENTS_REMOTE" "$AGENTS_DIR" \

@@ -312,8 +312,7 @@ def _sweep(agents: Path, link, capture: _Capture, done: "set[str]") -> None:
         capture.context = "[%s] " % (path.parent.name if path.name == ".agents" else path.name)
         if _wants_sync(path, link):
             capture.info("sweep: syncing %s", branch)
-            link.sync_worktree(path, branch, "sync: %s session" % capture.context.strip(" []"),
-                               logger=capture)
+            link.sync_worktree(path, "sync: %s session" % capture.context.strip(" []"), logger=capture)
     capture.context = ""
 
 

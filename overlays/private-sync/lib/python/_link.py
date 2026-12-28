@@ -860,56 +860,193 @@ def _store_branch_target(project_dir: Path, agents_dir: Path, name: str) -> "str
 
 
 def _pull_failure(res) -> str:
-    return (res.stderr or "").strip().splitlines()[-1:] and (res.stderr or "").strip().splitlines()[-1] or ""
+    return ((res.stderr or "").strip().splitlines() or [""])[-1]
 
 
-def _push_retrying(target: Path, push_args, pull_args, *, config_args, auth_env, log):
-    """Push; when another process pushed first (rejected), rebase onto it and push again, twice
-    at most. Returns the last result."""
-    res = _git(target, *push_args, capture=True, config_args=config_args, env=auth_env)
+class _Stopped(Exception):
+    """A folder that must not be committed to or pushed as it is; the message says what to do."""
+
+
+def _rebasing(target: Path) -> bool:
+    out = _git(target, "rev-parse", "--git-path", "rebase-merge", "--git-path", "rebase-apply/rebasing",
+               capture=True).stdout or ""
+    return any((Path(target) / line).exists() for line in out.splitlines() if line)
+
+
+def _unmerged(target: Path) -> bool:
+    return bool((_git(target, "ls-files", "-u", capture=True).stdout or "").strip())
+
+
+def _checked_out(target: Path) -> "str | None":
+    """The branch checked out in ``target``, or None on a detached HEAD."""
+    head = _git(target, "symbolic-ref", "--short", "-q", "HEAD", capture=True).stdout.strip()
+    if not head and _rebasing(target):
+        raise _Stopped("a rebase is in progress in %s; finish it (`git -C %s rebase --continue`) or undo it "
+                       "(`rebase --abort`), then sync again" % (target, target))
+    if _unmerged(target):
+        raise _Stopped("%s has unmerged files; resolve them (`git -C %s status`), then sync again"
+                       % (target, target))
+    return head or None
+
+
+def _remote_branch(target: Path, branch: str) -> "tuple[str, str] | None":
+    """``(remote, branch there)`` for a local branch: its upstream, else the same name on ``origin``.
+    None without such a remote."""
+    remotes = (_git(target, "remote", capture=True).stdout or "").split()
+    out = _git(target, "for-each-ref", "--format=%(upstream:remotename) %(upstream:remoteref)",
+               "refs/heads/" + branch, capture=True).stdout or ""
+    remote, _, ref = out.strip().partition(" ")
+    if remote in remotes and ref.startswith("refs/heads/"):
+        return remote, ref[len("refs/heads/"):]
+    return ("origin", branch) if "origin" in remotes else None
+
+
+def _autostash(target: Path, commit: str) -> "tuple[str, str] | None":
+    """``(stash@{n}, id)`` of the work git set aside for a pull that started at ``commit``. The stash
+    is shared by every worktree, so the entry is known by what it was made on."""
+    out = _git(target, "stash", "list", "--format=%gd %H %P %gs", capture=True).stdout or ""
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) > 3 and fields[2] == commit and fields[-1] == "autostash":
+            return fields[0], fields[1]
+    return None
+
+
+def _put_back(target: Path, before: str) -> bool:
+    """Undo a pull whose uncommitted work did not fit on top of it: the branch at ``before`` again,
+    with that work in the folder."""
+    entry = _autostash(target, before)
+    if entry is None:
+        return False
+    if _git(target, "reset", "-q", "--hard", before, capture=True).returncode:
+        return False
+    if _git(target, "stash", "apply", "-q", entry[1], capture=True).returncode:
+        return False
+    entry = _autostash(target, before)
+    if entry is not None:
+        _git(target, "stash", "drop", "-q", entry[0], capture=True)
+    return True
+
+
+def _pull(target: Path, remote: str, branch: str, *, config_args, auth_env, log) -> None:
+    """Rebase what ``target`` has checked out onto ``branch`` of ``remote``.
+
+    A remote that cannot be reached, or has no such branch, is said and is no failure. When the two
+    cannot be put together the pull is undone (no rebase in progress, the uncommitted work back in
+    the folder) and :class:`_Stopped` is raised."""
+    before = _git(target, "rev-parse", "-q", "--verify", "HEAD", capture=True).stdout.strip()
+    log("git pull --rebase --autostash %s %s", remote, branch)
+    res = _git(target, "pull", "--rebase", "--autostash", remote, branch, capture=True,
+               config_args=config_args, env=auth_env)
+    undone = True
+    if res.returncode and _rebasing(target):
+        undone = _git(target, "rebase", "--abort", capture=True).returncode == 0
+    elif _unmerged(target):
+        undone = _put_back(target, before)
+    elif res.returncode == 0:
+        return
+    else:
+        asked = 124 if res.returncode == 124 else _git(
+            target, "ls-remote", "--exit-code", "--heads", remote, "refs/heads/" + branch, capture=True,
+            config_args=config_args, env=auth_env).returncode
+        if asked == 2:
+            log("note: %s has no branch %s; nothing to pull", remote, branch)
+            return
+        if asked:
+            log("note: pull of %s skipped/failed (%s)", branch, _pull_failure(res))
+            return
+    if not undone:
+        raise _Stopped("%s could not be rebased onto %s/%s, nor put back as it was; see `git -C %s status` "
+                       "and `git -C %s stash list`" % (target, remote, branch, target, target))
+    raise _Stopped("%s could not be rebased onto %s/%s; the pull was undone and the files there are as they "
+                   "were. Commit your changes, run `git -C %s pull --rebase %s %s`, resolve what conflicts, "
+                   "then sync again" % (target, remote, branch, target, remote, branch))
+
+
+def _push(target: Path, local: str, remote: str, branch: str, *, config_args, auth_env, log):
+    """Push ``local``; when another process pushed first (rejected), rebase onto it and push again,
+    twice at most. Returns the last result."""
+    args = ("push", "-u", remote, "%s:refs/heads/%s" % (local, branch))
+    log("git push -u %s %s", remote, branch)
+    res = _git(target, *args, capture=True, config_args=config_args, env=auth_env)
     for _ in range(2):
         text = (res.stderr or "").lower()
         if res.returncode == 0 or "rejected" not in text and "non-fast-forward" not in text:
             break
         log("note: push raced another; rebasing and retrying")
-        _git(target, *pull_args, capture=True, config_args=config_args, env=auth_env)
-        res = _git(target, *push_args, capture=True, config_args=config_args, env=auth_env)
+        _pull(target, remote, branch, config_args=config_args, auth_env=auth_env, log=log)
+        res = _git(target, *args, capture=True, config_args=config_args, env=auth_env)
     return res
 
 
-def _sync_branch(target: Path, branch: str, message: str, *, pull: bool, push: bool,
-                 config_args, auth_env, log) -> None:
-    """Commit and push a project's worktree on its own branch."""
-    pull_args = ("pull", "--rebase", "--autostash", "origin", branch)
-    if pull and _has_origin(target):
-        res = _git(target, *pull_args, capture=True, config_args=config_args, env=auth_env)
-        if res.returncode != 0:
-            log("note: pull of %s skipped/failed (%s)", branch, _pull_failure(res))
-    _git(target, "add", "-A")
-    if (_git(target, "status", "--porcelain", capture=True).stdout or "").strip():
-        log("git commit -m %r (branch %s)", message, branch)
-        _git(target, "commit", "-m", message)
-    if push and _has_origin(target):
-        res = _push_retrying(target, ("push", "-u", "origin", branch), pull_args,
-                             config_args=config_args, auth_env=auth_env, log=log)
-        if res.returncode != 0:
-            log("WARN: git push of %s failed: %s", branch, (res.stderr or "").strip())
+def _sync_repo(target: Path, message: str, *, pull: bool, push: bool, config_args, auth_env, log,
+               before_add=None) -> int:
+    """Pull, commit and push the branch checked out in ``target``. ``before_add`` is called after the
+    pull. 1 when the folder could not be synced as it is, which ``log`` says; else 0."""
+    try:
+        local = _checked_out(target)
+        there = _remote_branch(target, local) if local and (pull or push) else None
+        if local is None:
+            log("WARN: %s has a detached HEAD: nothing is pulled or pushed; check a branch out there to sync it",
+                target)
+        if there and pull:
+            _pull(target, *there, config_args=config_args, auth_env=auth_env, log=log)
+        if before_add is not None:
+            before_add()
+        _git(target, "add", "-A")
+        if (_git(target, "status", "--porcelain", capture=True).stdout or "").strip():
+            log("git commit -m %r (%s)", message, local or "detached HEAD")
+            _git(target, "commit", "-m", message)
+        else:
+            log("nothing to commit")
+        if there and push:
+            res = _push(target, local, *there, config_args=config_args, auth_env=auth_env, log=log)
+            if res.returncode != 0:
+                log("WARN: git push of %s failed: %s", local, (res.stderr or "").strip())
+    except _Stopped as exc:
+        log("WARN: %s", exc)
+        return 1
+    return 0
 
 
-def sync_worktree(target, branch: str, message: str, *, pull: bool = True, push: bool = True,
-                  logger=None) -> None:
+def pull_store(agents_dir, logger=None) -> int:
+    """Pull the branch checked out in ``agents_dir``, as a sync does, without committing or pushing.
+    1 when it could not be rebased (undone, and said through ``logger``), else 0."""
+    log = _Log(logger)
+    target = Path(agents_dir).expanduser().resolve()
+    config_args, auth_env, auth_tmp = _agents_git_auth(log)
+    try:
+        local = _checked_out(target)
+        there = _remote_branch(target, local) if local else None
+        if local is None:
+            log("note: %s has a detached HEAD; nothing is pulled", target)
+        if there:
+            _pull(target, *there, config_args=config_args, auth_env=auth_env, log=log)
+    except _Stopped as exc:
+        log("WARN: %s", exc)
+        return 1
+    finally:
+        _drop_auth(auth_tmp)
+    return 0
+
+
+def _drop_auth(auth_tmp) -> None:
+    if auth_tmp:
+        try:
+            os.unlink(auth_tmp)
+        except OSError:
+            pass
+
+
+def sync_worktree(target, message: str, *, pull: bool = True, push: bool = True, logger=None) -> int:
     """Commit and push one linked store worktree on its own branch, with the token auth."""
     log = _Log(logger)
     config_args, auth_env, auth_tmp = _agents_git_auth(log)
     try:
-        _sync_branch(Path(target), branch, message, pull=pull, push=push,
-                     config_args=config_args, auth_env=auth_env, log=log)
+        return _sync_repo(Path(target), message, pull=pull, push=push,
+                          config_args=config_args, auth_env=auth_env, log=log)
     finally:
-        if auth_tmp:
-            try:
-                os.unlink(auth_tmp)
-            except OSError:
-                pass
+        _drop_auth(auth_tmp)
 
 
 def _warn_gitignore(project_dir: Path, log) -> None:
@@ -1256,6 +1393,10 @@ def sync_agents(
     first, making first-time bootstrap a single command. Neither is required: a
     store that never leaves the machine is a valid setup.
 
+    The git path pulls and pushes the branch checked out in ``agents_dir`` (its upstream, else
+    ``origin/<branch>``), so a project's worktree given as ``agents_dir`` syncs on its own branch.
+    Returns non-zero when a pull could not be rebased: it is undone and nothing is committed.
+
     ``main=False`` syncs only the project's own branch worktree, not the agents dir's own
     branch or ``hooks/sync`` (the caller already did, for another project of the same run)."""
     log = _Log(logger)
@@ -1275,7 +1416,7 @@ def sync_agents(
         if project_branch is not None:
             # Branch layout: the project's .agents is its own worktree; it is
             # committed and pushed on its branch below, after any hook.
-            branch_target = (target, project_branch)
+            branch_target = target
         elif target.is_dir() and not os.path.islink(str(target)):
             if (target / ".git").exists():
                 # Same guard as link_project's adoption: a git checkout at
@@ -1299,8 +1440,7 @@ def sync_agents(
     # below is only the bundled default.
     if not main:
         if branch_target is not None and not dry_run:
-            sync_worktree(branch_target[0], branch_target[1], message, pull=pull, push=push,
-                          logger=logger)
+            return sync_worktree(branch_target, message, pull=pull, push=push, logger=logger)
         return 0
 
     hook_rc = _run_sync_hook(agents_dir, message=message, dry_run=dry_run, log=log)
@@ -1327,8 +1467,13 @@ def sync_agents(
         if not dry_run:
             _git(agents_dir, "remote", "add", "origin", remote)
 
+    def rules() -> None:
+        # A worktree's branch is one project's store, with the rules it was given when it was made.
+        if not ((agents_dir / ".git").is_file() and (agents_dir / ".gitignore").exists()):
+            ensure_store_gitignore(agents_dir, dry_run=dry_run, log=log)
+
     if dry_run:
-        ensure_store_gitignore(agents_dir, dry_run=True, log=log)
+        rules()
         log("[dry-run] would git add -A && commit -m %r%s", message,
             " && push" if push else "")
         return 0
@@ -1337,41 +1482,13 @@ def sync_agents(
     # through the private-sync hook that would otherwise source the git-auth
     # bypass, so apply it here too. No-op unless DOTAGENTS_AGENTS_TOKEN is set.
     config_args, auth_env, auth_tmp = _agents_git_auth(log)
+    options = {"pull": pull, "push": push, "config_args": config_args, "auth_env": auth_env, "log": log}
     try:
+        failed = 0
         if branch_target is not None:
-            _sync_branch(branch_target[0], branch_target[1], message, pull=pull,
-                         push=push, config_args=config_args, auth_env=auth_env, log=log)
-        if pull and _has_origin(agents_dir):
-            log("git pull --rebase --autostash")
-            res = _git(agents_dir, "pull", "--rebase", "--autostash", "origin", "HEAD",
-                       capture=True, config_args=config_args, env=auth_env)
-            if res.returncode != 0:
-                log("note: pull skipped/failed (%s)", (res.stderr or "").strip().splitlines()[-1:]
-                    and (res.stderr or "").strip().splitlines()[-1] or "no upstream yet")
-
-        # After the pull, so a block another machine already pushed is seen
-        # and not written twice; before the add, so it shapes this commit.
-        ensure_store_gitignore(agents_dir, log=log)
-        _git(agents_dir, "add", "-A")
-        status = _git(agents_dir, "status", "--porcelain", capture=True)
-        if (status.stdout or "").strip():
-            log("git commit -m %r", message)
-            _git(agents_dir, "commit", "-m", message)
-        else:
-            log("nothing to commit")
-
-        if push and _has_origin(agents_dir):
-            log("git push -u origin HEAD")
-            res = _push_retrying(
-                agents_dir, ("push", "-u", "origin", "HEAD"),
-                ("pull", "--rebase", "--autostash", "origin", "HEAD"),
-                config_args=config_args, auth_env=auth_env, log=log)
-            if res.returncode != 0:
-                log("WARN: git push failed: %s", (res.stderr or "").strip())
+            failed = _sync_repo(branch_target, message, **options)
+        # The rules are looked at after the pull, so a block another machine already pushed is seen
+        # and not written twice; and before the add, so they shape this commit.
+        return _sync_repo(agents_dir, message, before_add=rules, **options) or failed
     finally:
-        if auth_tmp:
-            try:
-                os.unlink(auth_tmp)
-            except OSError:
-                pass
-    return 0
+        _drop_auth(auth_tmp)
