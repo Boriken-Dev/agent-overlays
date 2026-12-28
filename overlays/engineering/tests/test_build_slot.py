@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -16,6 +17,7 @@ import pytest
 
 from tools_env import no_machine_agent_files  # noqa: F401  (an autouse fixture)
 
+import _procs
 import _slots
 
 duho = pytest.importorskip("duho")
@@ -154,6 +156,161 @@ def test_ps_rows_parse():
     text = "  10     1 cargo           cargo test --workspace\n 11 10 /usr/bin/rustc rustc --edition 2021\nbad\n"
     assert _slots.parse_ps(text) == [("10", "1", "cargo", "cargo test --workspace"),
                                      ("11", "10", "rustc", "rustc --edition 2021")]
+
+
+# --- a process that does no work ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def idle_process():
+    """(process name, a mark in its command line): one that only sleeps, started for the test."""
+    if os.name == "nt":
+        mark, argv = "127.0.0.77", [shutil.which("ping"), "-n", "120", "127.0.0.77"]
+        name = "ping"
+    else:
+        mark = "61.7341"
+        argv, name = [shutil.which("sleep"), mark], "sleep"
+    process = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    yield name, mark
+    process.kill()
+    process.wait()
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="no CPU time to sample through ps")
+def test_an_old_process_that_uses_no_cpu_is_not_counted(slot_dir, idle_process, monkeypatch):
+    name, mark = idle_process
+    time.sleep(0.5)  # past its start-up
+    config = _slots.SlotConfig(dir=slot_dir, processes=[name])
+    assert [line for line in _slots.Slot(config).lister() if mark in line]  # young: it counts
+    monkeypatch.setattr(_slots, "IDLE_AFTER", 0.0, raising=False)
+    monkeypatch.setattr(_slots, "IDLE_SAMPLE", 1.0, raising=False)
+    assert not [line for line in _slots.Slot(config).lister() if mark in line]
+
+
+def proc(pid, ppid, name, cpu, age=3600.0, started=None, line=None, cwd=None):
+    return _procs.Proc(pid, ppid, name, line or name, age, cpu, pid if started is None else started, cwd)
+
+
+def watch(*tables, processes=("cargo", "flutter_tester"), sample=5.0):
+    """`Builds` over `tables` ({pid: Proc} at each look at the system, the last repeating), on a clock that only
+    its sleeping moves."""
+    left, now, slept = list(tables), [0.0], []
+
+    def snapshot():
+        table = left.pop(0) if len(left) > 1 else left[0]
+        return {"local": {p.pid: p for p in table}}
+
+    def sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    builds = _slots.Builds(_slots.SlotConfig(processes=list(processes)), snapshot=snapshot, sample=sample,
+                           clock=lambda: now[0], sleep=sleep)
+    return builds, now, slept
+
+
+def idle_of(builds):
+    return {b.pid: b.idle for b in builds.look()}
+
+
+def test_an_old_build_with_no_cpu_between_two_samples_is_idle():
+    builds, _, slept = watch([proc(10, 1, "flutter_tester", 4.0)])
+    assert idle_of(builds) == {10: True} and slept == [5.0]
+
+
+def test_a_young_build_counts_and_nothing_is_waited_for():
+    builds, _, slept = watch([proc(10, 1, "cargo", 0.0, age=599.0)])
+    assert idle_of(builds) == {10: False} and slept == []
+
+
+def test_a_build_that_waits_for_a_moment_still_counts():
+    """It used CPU between the two samples, however long it paused inside them."""
+    builds, _, _ = watch([proc(10, 1, "cargo", 4.0)], [proc(10, 1, "cargo", 4.5)])
+    assert idle_of(builds) == {10: False}
+
+
+def test_the_work_of_a_builds_children_is_its_own():
+    before = [proc(10, 1, "cargo", 4.0), proc(11, 10, "test-binary", 100.0)]
+    after = [proc(10, 1, "cargo", 4.0), proc(11, 10, "test-binary", 104.0)]
+    assert idle_of(watch(before, after)[0]) == {10: False}
+    started = [proc(10, 1, "cargo", 4.0), proc(12, 10, "cc", 0.0)]
+    assert idle_of(watch([proc(10, 1, "cargo", 4.0)], started)[0]) == {10: False}
+    # A process that is older than its "parent" was started by an earlier holder of that pid.
+    other = [proc(10, 1, "cargo", 4.0, started=50), proc(11, 10, "busy", 1.0, started=2)]
+    later = [proc(10, 1, "cargo", 4.0, started=50), proc(11, 10, "busy", 9.0, started=2)]
+    assert idle_of(watch(other, later)[0]) == {10: True}
+
+
+def test_a_later_look_uses_the_samples_already_taken():
+    builds, now, slept = watch([proc(10, 1, "cargo", 4.0)])
+    assert idle_of(builds) == {10: True}
+    assert idle_of(builds) == {10: True} and slept == [5.0]  # at once after: no second wait
+    now[0] += 30.0
+    assert idle_of(builds) == {10: True} and slept == [5.0]
+
+
+def test_a_build_that_wakes_counts_again():
+    table = [proc(10, 1, "cargo", 4.0)]
+    builds, now, _ = watch(table, table, [proc(10, 1, "cargo", 9.0)])
+    assert idle_of(builds) == {10: True}
+    now[0] += 10.0
+    assert idle_of(builds) == {10: False}
+
+
+def test_a_process_whose_cpu_time_is_not_known_counts():
+    builds, _, slept = watch([proc(10, 1, "cargo", None)])
+    assert idle_of(builds) == {10: False} and slept == []
+
+
+DUMP = """100
+1000.50 3000.00
+@stat
+7 (flutter_tester) S 1 7 7 0 -1 4194560 100 0 0 0 2 1 0 0 20 0 9 0 500 1000 10 1844
+8 (car go) x) R 1 8 8 0 -1 4194560 100 0 0 0 300 100 20 10 20 0 9 0 90000 1000 10 1844
+@args
+      7 /opt/flutter/flutter_tester --disable-vm-service
+      8 cargo test --workspace
+@cwd
+lrwxrwxrwx 1 u u 0 Jan  1 00:00 /proc/7/cwd -> /home/u/a project
+"""
+
+
+def test_a_proc_dump_gives_age_cpu_time_and_folder():
+    found = _procs.parse_dump(DUMP)
+    tester, cargo = found[7], found[8]
+    assert (tester.name, tester.ppid, tester.cpu, tester.age) == ("flutter_tester", 1, 0.03, 995.5)
+    assert tester.line == "/opt/flutter/flutter_tester --disable-vm-service" and tester.cwd == "/home/u/a project"
+    assert (cargo.name, cargo.cpu, cargo.age, cargo.cwd) == ("car go) x", 4.3, 100.5, None)
+
+
+def test_an_idle_build_inside_wsl_is_not_counted(monkeypatch):
+    commands = []
+
+    def run(argv, **kwargs):
+        commands.append(argv)
+        return subprocess.CompletedProcess(argv, 0, DUMP, "")
+
+    monkeypatch.setattr(_procs.subprocess, "run", run)
+    builds = _slots.Builds(_slots.SlotConfig(), snapshot=lambda: {"wsl Box": _procs.wsl_processes("Box")},
+                           sample=0.0, sleep=lambda seconds: None)
+    [tester] = builds.look()
+    assert (tester.system, tester.name, tester.pid, tester.idle) == ("wsl Box", "flutter_tester", 7, True)
+    assert commands[0][:6] == ["wsl", "-d", "Box", "--exec", "sh", "-c"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc")
+def test_the_wsl_script_reads_this_linux(monkeypatch):
+    real = subprocess.run
+    monkeypatch.setattr(_procs.subprocess, "run", lambda argv, **kw: real(argv[4:], **kw))  # no wsl.exe prefix
+    found = _procs.wsl_processes("any")[os.getpid()]
+    assert found.cpu > 0 and found.age >= 0 and found.cwd == os.getcwd() and found.line
+
+
+def test_this_process_is_listed_with_its_folder_and_times():
+    me = _procs.local_processes(lambda name: True)[os.getpid()]
+    assert me.line and me.age is not None and me.age >= 0
+    if os.name == "nt" or sys.platform.startswith("linux"):
+        assert me.cpu > 0 and Path(me.cwd) == Path.cwd()
 
 
 # --- the limit ---------------------------------------------------------------------------------------------------

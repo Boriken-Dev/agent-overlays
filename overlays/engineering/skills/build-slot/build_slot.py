@@ -5,7 +5,8 @@
 A heavy build is a running cargo, rustc, Flutter test or Dart build or test; `[build_slot] processes` in
 `~/.agents/agent-tools.local.toml` changes the names, and `wsl = [distro, ...]` counts them inside those WSL
 distributions too (Windows). Pass the build after `--`; with no command it only waits for a slot, which two
-callers can both see free at once.
+callers can both see free at once. One that has run for over ten minutes and uses no CPU between two samples is idle
+and not counted (Windows, Linux and WSL).
 
 A new heavy build is admitted only while all of these hold, checked every few seconds:
 

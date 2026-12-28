@@ -1,6 +1,7 @@
 """Build slots and the machine-wide gate lock, shared by `build-slot` and `gate`.
 
-A heavy build is a running cargo, rustc, Flutter test or Dart build or test (the names are configurable).
+A heavy build is a running cargo, rustc, Flutter test or Dart build or test (the names are configurable). One that
+has run for ten minutes and uses no CPU is idle and not counted (`Builds`).
 `Slot` lets a caller start one only while the machine has room for it (available memory, CPU load, free disk) and
 fewer than a ceiling run; starts are serialised through a gate directory so two callers never take the same room.
 `GateLock` is the lock that whole-workspace test runs share: a directory created with `mkdir`, with a `holder`
@@ -22,9 +23,7 @@ Standard library only.
 
 from __future__ import annotations
 
-import csv
 import ctypes
-import io
 import os
 import re
 import shutil
@@ -37,6 +36,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import _procs
+
 DEFAULT_LIMIT = 8
 DEFAULT_PROCESSES = ["cargo", "rustc", "flutter_tester", "dart build", "dart test", "dart compile"]
 DEFAULT_MAX_WAIT = 7200
@@ -44,6 +45,11 @@ DEFAULT_EVERY = 10
 DEFAULT_SETTLE = 20
 DEFAULT_POLL = 5
 DEFAULT_LOCK_EVERY = 20
+#: A heavy build is idle, and not counted, when it has run longer than this many seconds and its process tree used at
+#: most IDLE_CPU of one core between two samples at least IDLE_SAMPLE seconds apart.
+IDLE_AFTER = 600.0
+IDLE_SAMPLE = 5.0
+IDLE_CPU = 0.02
 #: A gate directory without a readable pid file is taken over after this many seconds.
 GATE_STALE_SECONDS = 30
 EXIT_NOT_STARTED = 127
@@ -202,9 +208,9 @@ def _names(processes: list[str]) -> dict[str, set[str]]:
     return table
 
 
-def heavy_tops(rows: list[tuple[str, str, str, str]], processes: list[str]) -> list[tuple[str, str]]:
-    """[(name, command line)] of the heavy builds in `rows` (pid, ppid, name, command line), a process tree
-    counted once by its top process."""
+def _tops(rows: list[tuple[str, str, str, str]], processes: list[str]) -> list[tuple[str, str, str, str]]:
+    """The rows (pid, ppid, name, command line) that are heavy builds, a process tree counted once by its top
+    process."""
     wanted = _names(processes)
     named = [(pid, ppid, name.lower().removesuffix(".exe"), line) for pid, ppid, name, line in rows]
     named = [row for row in named if row[2] in wanted]
@@ -215,8 +221,13 @@ def heavy_tops(rows: list[tuple[str, str, str, str]], processes: list[str]) -> l
             continue
         words = wanted[name]
         if not words or any(word in line.lower() for word in words):
-            tops.append((name, line))
+            tops.append((pid, ppid, name, line))
     return tops
+
+
+def heavy_tops(rows: list[tuple[str, str, str, str]], processes: list[str]) -> list[tuple[str, str]]:
+    """[(name, command line)] of the heavy builds in `rows`."""
+    return [(name, line) for _, _, name, line in _tops(rows, processes)]
 
 
 def parse_ps(text: str) -> list[tuple[str, str, str, str]]:
@@ -229,46 +240,123 @@ def parse_ps(text: str) -> list[tuple[str, str, str, str]]:
     return rows
 
 
-def _windows_rows(processes: list[str]) -> list[tuple[str, str, str, str]]:
-    names = " OR ".join(f"Name='{name}.exe'" for name in _names(processes))
-    done = subprocess.run(
-        ["powershell", "-NoProfile", "-Command",
-         f'Get-CimInstance Win32_Process -Filter "{names}" '
-         "| Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Csv -NoTypeInformation"],
-        capture_output=True, text=True, timeout=60)
-    return [(r["ProcessId"], r["ParentProcessId"], r["Name"], r["CommandLine"] or "")
-            for r in csv.DictReader(io.StringIO(done.stdout))]
+# --- the running builds --------------------------------------------------------------------------------------
 
 
-def local_builds(config: SlotConfig) -> list[str]:
-    try:
-        if os.name == "nt":
-            rows = _windows_rows(config.processes)
-        else:
-            rows = parse_ps(subprocess.run(["ps", "-eo", "pid=,ppid=,comm=,args="], capture_output=True,
-                                           text=True, timeout=60).stdout)
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    system = "windows" if os.name == "nt" else "local"
-    return [f"{system} {name}: {line[:120]}" for name, line in heavy_tops(rows, config.processes)]
+@dataclass
+class Build:
+    """A running heavy build, by its top process."""
+
+    system: str            # "windows", "local" or "wsl DISTRO"
+    name: str
+    pid: int
+    line: str
+    seconds: float | None  # how long it has run
+    folder: str | None     # where it runs, when that can be read
+    idle: bool = False     # old and using no CPU: not counted
+
+    @property
+    def label(self) -> str:
+        return f"{self.system} {self.name}: {self.line[:120]}"
 
 
-def wsl_builds(config: SlotConfig) -> list[str]:
-    found: list[str] = []
-    if os.name != "nt":
-        return found
-    for distro in config.wsl:
+def snapshot(config: SlotConfig) -> dict[str, dict[int, "_procs.Proc"]]:
+    """The processes of every system builds are counted on; a system that cannot be asked has none."""
+    names = _names(config.processes)
+
+    def wanted(name: str) -> bool:
+        return name.lower().removesuffix(".exe") in names
+
+    sources = [("windows" if os.name == "nt" else "local", lambda: _procs.local_processes(wanted))]
+    if os.name == "nt":
+        sources += [(f"wsl {distro}", lambda distro=distro: _procs.wsl_processes(distro, wanted))
+                    for distro in config.wsl]
+    found = {}
+    for system, ask in sources:
         try:
-            done = subprocess.run(["wsl", "-d", distro, "--", "ps", "-eo", "pid=,ppid=,comm=,args="],
-                                  capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        # When WSL itself fails, wsl.exe prints a UTF-16 error; only parsed process rows count.
-        if done.returncode != 0:
-            continue
-        found += [f"wsl {distro} {name}: {line[:120]}"
-                  for name, line in heavy_tops(parse_ps(done.stdout), config.processes)]
+            found[system] = ask()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            found[system] = {}
     return found
+
+
+def _tree(processes: dict[int, "_procs.Proc"], top: int) -> set[int]:
+    """`top` and its descendants. A process older than its parent's pid holder is not its child."""
+    children: dict[int, list[int]] = {}
+    for process in processes.values():
+        children.setdefault(process.ppid, []).append(process.pid)
+    found, left = {top}, [top]
+    while left:
+        parent = processes[left.pop()]
+        for pid in children.get(parent.pid, []):
+            born = processes[pid].started
+            if pid not in found and (born is None or parent.started is None or born >= parent.started):
+                found.add(pid)
+                left.append(pid)
+    return found
+
+
+def _no_work(top: int, before: dict[int, "_procs.Proc"], after: dict[int, "_procs.Proc"], seconds: float) -> bool:
+    """Whether the build's process tree is the same in both samples and used practically no CPU between them."""
+    if top not in before:
+        return False
+    tree = _tree(after, top)
+    if tree != _tree(before, top):
+        return False
+    used = 0.0
+    for pid in tree:
+        first, second = before[pid], after[pid]
+        if first.cpu is None or second.cpu is None or first.started != second.started:
+            return False
+        used += second.cpu - first.cpu
+    return used <= IDLE_CPU * seconds
+
+
+class Builds:
+    """The running heavy builds, the idle ones marked. It keeps its samples, so only the first look at an old build
+    waits `sample` seconds for a second one."""
+
+    def __init__(self, config: SlotConfig, *, snapshot: Callable[[], dict] | None = None, sample: float | None = None,
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
+        self.config = config
+        self.sample = IDLE_SAMPLE if sample is None else sample
+        self._snapshot = snapshot
+        self._clock, self._sleep = clock, sleep
+        self._seen: list[tuple[float, dict]] = []  # (when, processes), oldest first
+
+    def _look_once(self) -> tuple[float, dict, list[Build]]:
+        systems = self._snapshot() if self._snapshot else snapshot(self.config)
+        builds = []
+        for system, processes in systems.items():
+            rows = [(str(p.pid), str(p.ppid), p.name, p.line) for p in processes.values()]
+            for pid, _, name, line in _tops(rows, self.config.processes):
+                top = processes[int(pid)]
+                builds.append(Build(system, name, top.pid, line, top.age, top.cwd))
+        return self._clock(), systems, builds
+
+    def look(self) -> list[Build]:
+        taken, systems, builds = self._look_once()
+
+        def old(build: Build) -> bool:
+            return (build.seconds is not None and build.seconds > IDLE_AFTER
+                    and systems[build.system][build.pid].cpu is not None)
+
+        if any(map(old, builds)):
+            base = next((s for s in reversed(self._seen) if taken - s[0] >= self.sample), None)
+            if base is None:
+                if not self._seen:
+                    self._seen.append((taken, systems))
+                base = self._seen[0]
+                self._sleep(max(0.0, base[0] + self.sample - taken))
+                taken, systems, builds = self._look_once()
+            for build in filter(old, builds):
+                build.idle = _no_work(build.pid, base[1].get(build.system, {}), systems[build.system],
+                                      taken - base[0])
+        self._seen.append((taken, systems))
+        # Only the newest sample that is old enough, and those after it, are ever compared again.
+        usable = [index for index, (when, _) in enumerate(self._seen) if taken - when >= self.sample]
+        del self._seen[:usable[-1] if usable else 0]
+        return builds
 
 
 def _kernel32() -> Any:
@@ -360,7 +448,8 @@ class Slot:
         self.config = config
         self.say = say
         self.measure = measure
-        self.lister = lister or (lambda: local_builds(config) + wsl_builds(config))
+        builds = Builds(config)
+        self.lister = lister or (lambda: [build.label for build in builds.look() if not build.idle])
 
     def limit(self, fixed: int | None) -> int:
         """`fixed`, else the limit file (read on every check, so a change reaches callers already waiting), else

@@ -21,6 +21,9 @@ When the overlay's `[scripts]` launcher is on `PATH`, invoke `build-slot` direct
 
 ## When a build is admitted
 
+A heavy build over ten minutes old whose process tree uses no CPU between two samples is idle and takes no slot
+(Windows, Linux, WSL).
+
 Callers waiting on one machine are admitted first come, first served (a ticket each in `<dir>/queue/`): only the oldest
 is measured, so its own lower `--limit` or fuller disk holds back those behind it too.
 
