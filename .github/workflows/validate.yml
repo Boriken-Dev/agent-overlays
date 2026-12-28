@@ -1,7 +1,7 @@
 name: Validate
 
 # Started by hand: it reads every overlay and the catalog with coqui-aos, and
-# checks that the committed icons are the ones tools/make_icons.py draws.
+# checks the size and pixels of the committed icons against tools/make_icons.py.
 on:
   workflow_dispatch:
     inputs:

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Draw each overlay's icon: a white glyph on a coloured rounded square, 256 by 256 PNG.
 
-Standard library only, and deterministic: the same script writes the same bytes.
+Standard library only, and deterministic: the same script draws the same pixels (the packed bytes follow the zlib build).
 
     python tools/make_icons.py            # write overlays/<name>/icon.png
-    python tools/make_icons.py --check    # exit 1 when a committed icon differs
+    python tools/make_icons.py --check    # exit 1 when a committed icon's size or pixels differ
     python tools/make_icons.py --sheet out.png   # all icons side by side, for a look
 """
 
@@ -248,6 +248,43 @@ def png(raw, width=SIZE, height=SIZE):
     )
 
 
+def picture(data):
+    """(width, height, filtered rows) of a PNG as `png` writes one, or None for anything else.
+
+    The rows are compared unpacked: zlib builds differ in the bytes they pack the same picture into.
+    """
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    at, header, packed = 8, b"", bytearray()
+    while at + 12 <= len(data):
+        length, kind = struct.unpack(">I4s", data[at : at + 8])
+        end = at + 8 + length
+        if end + 4 > len(data):
+            return None
+        body = data[at + 8 : end]
+        crc, = struct.unpack(">I", data[end : end + 4])
+        if crc != zlib.crc32(data[at + 4 : end]):
+            return None
+        if kind == b"IHDR":
+            header = body
+        elif kind == b"IDAT":
+            packed.extend(body)
+        elif kind == b"IEND":
+            if length or end + 4 != len(data):
+                return None
+            break
+        at = end + 4
+    else:
+        return None
+    if len(header) != 13 or header[8:] != bytes((8, 6, 0, 0, 0)):
+        return None
+    try:
+        rows = zlib.decompress(packed)
+    except zlib.error:
+        return None
+    return (*struct.unpack(">II", header[:8]), rows)
+
+
 def sheet(rendered):
     names = sorted(rendered)
     width = SIZE * len(names)
@@ -266,7 +303,7 @@ def sheet(rendered):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--check", action="store_true", help="exit 1 when a committed icon differs")
+    parser.add_argument("--check", action="store_true", help="exit 1 when a committed icon's size or pixels differ")
     parser.add_argument("--sheet", metavar="PNG", help="also write every icon side by side to this file")
     args = parser.parse_args()
 
@@ -274,11 +311,11 @@ def main():
     stale = []
     for name, raw in rendered.items():
         path = ROOT / "overlays" / name / "icon.png"
-        data = png(raw)
         if args.check:
-            if not path.is_file() or path.read_bytes() != data:
+            if not path.is_file() or picture(path.read_bytes()) != (SIZE, SIZE, raw):
                 stale.append(name)
         else:
+            data = png(raw)
             path.write_bytes(data)
             print(f"wrote {path.relative_to(ROOT).as_posix()} ({len(data)} bytes)")
     if args.sheet:
