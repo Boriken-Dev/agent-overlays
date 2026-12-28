@@ -84,9 +84,11 @@ jobs:
         run: python -m pytest -q
 
   # The declared floors, exercised: every runtime dependency and feature extra
-  # installed AT the lower bound pyproject.toml declares (`>=X.Y.0` -> `==X.Y.0`),
-  # on the oldest supported Python. The matrix above only ever gets the newest
-  # releases, so a floor that no longer works would otherwise go unnoticed.
+  # installed AT the lower bound pyproject.toml declares (`>=`, `~=` or `==`,
+  # markers kept), on the oldest supported Python. The matrix above only ever gets
+  # the newest releases, so a floor that no longer works would otherwise go
+  # unnoticed. tools/floor_constraints.py is the python overlay's shared file:
+  # `pyshared update REPO tools/floor_constraints.py` puts it in the repository.
   floors:
     name: Test at the declared dependency floors
     runs-on: ubuntu-24.04 # the last with a Python 3.9
@@ -98,27 +100,9 @@ jobs:
         with:
           python-version: "3.9"
       - name: Pin every declared dependency to its floor
-        shell: python
         run: |
-          import re
-          import subprocess
-          import sys
-
-          subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tomli"], check=True)
-          import tomli
-
-          project = tomli.load(open("pyproject.toml", "rb"))["project"]
-          specs = list(project.get("dependencies", []))
-          for extra, deps in project.get("optional-dependencies", {}).items():
-              if extra not in ("dev", "docs"):
-                  specs += deps
-          pins = []
-          for spec in specs:
-              m = re.match(r"^\s*([A-Za-z0-9._-]+)(\[[^\]]*\])?\s*[^;]*?>=\s*([^,;\s]+)", spec)
-              if m:
-                  pins.append("%s==%s" % (m.group(1), m.group(3)))
-          open("floors.txt", "w").write("\n".join(pins) + "\n")
-          print("\n".join(pins) or "(no floors declared)")
+          python -m pip install -q tomli
+          python tools/floor_constraints.py --output floors.txt
       - name: Install at the floors
         run: python -m pip install -c floors.txt -e ".[dev,<extras-with-tests>]"
       - name: Run tests
