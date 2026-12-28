@@ -12,7 +12,8 @@
 `push` checks every commit above REMOTE/MAIN (author and committer are the identity, no forbidden trailer), that
 HEAD fast-forwards REMOTE/MAIN, the engineering overlay's `leak-check` script, the repository's `tools/build.py scan --all-refs` and each
 `pre_push` command; then pushes `HEAD:MAIN` and fast-forwards the `checkout` when one is set. When
-`tools/build.cfg` has a `[deps]` table and a lock file it names changed, `deps` follows.
+`tools/build.cfg` has a `[deps]` table and a lock file it names changed, `deps check` checks the pinned
+commit (or the published deps branch when unpinned). Refresh runs only if the check fails.
 
 A `push` refused after something went out exits 1 and ends with `pushed: ...; not pushed: ...`.
 
@@ -437,12 +438,42 @@ def push_main(guard: Guard, deps: bool) -> None:
         guard.owed_deps = guard.deps_branch()
     fast_forward_checkout(guard)
     if changed:
-        refresh_deps(guard)
+        if deps_cover_locks(guard):
+            guard.owed_deps = None
+            print("deps: nothing to refresh")
+        else:
+            refresh_deps(guard)
     elif locks:
         print("deps: no lock file changed")
 
 
 # --- deps -----------------------------------------------------------------------------------------------------
+
+
+def deps_cover_locks(guard: Guard) -> bool:
+    """Check the pin main actually uses, or the remote deps tip for a repository without a pin."""
+    ref = f"refs/remotes/{guard.remote}/{guard.deps_branch()}"
+    pin = guard.build_cfg()["deps"].get("pin", {})
+    if isinstance(pin, dict) and pin.get("lock"):
+        lock, item = pin["lock"], pin.get("item")
+        if not isinstance(lock, str) or not isinstance(item, str):
+            return False
+        try:
+            text = (guard.repo / lock).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return False
+        group, sep, name = item.partition(" ")
+        if not sep or not group or not name:
+            return False
+        row = re.search(rf"^{re.escape(group)}[ \t]+{re.escape(name)}[ \t]+(\S+)[ \t]", text, re.MULTILINE)
+        if not row:
+            return False
+        ref = row[1]
+    checked = guard.build("deps", "check", "--ref", ref, check=False)
+    if checked.returncode:
+        return False
+    print(checked.stdout.strip())
+    return True
 
 
 def refresh_deps(guard: Guard) -> None:
@@ -644,7 +675,7 @@ def build_parser() -> argparse.ArgumentParser:
     commit.add_argument("-m", required=True, metavar="MSG")
     commit.add_argument("-a", action="store_true", help="stage every tracked change first")
     commit.add_argument("paths", nargs="*", metavar="PATH")
-    push = sub.add_parser("push", help="check, push HEAD to main, fast-forward the checkout, refresh deps when a lock changed")
+    push = sub.add_parser("push", help="check, push HEAD to main, fast-forward the checkout, check changed locks before refreshing deps")
     push.add_argument("-C", default=here, metavar="DIR")
     push.add_argument("--no-deps", action="store_true", help="do not refresh the deps branch")
     push.add_argument("--branch", metavar="NAME", help="push HEAD to this branch instead of main, with the same checks")

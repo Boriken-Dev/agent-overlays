@@ -242,6 +242,9 @@ def git(cwd, *a):
                            "-c", "commit.gpgsign=false", *a], check=True, capture_output=True, text=True).stdout.strip()
 if rest[:2] == ["deps", "path"]:
     print(deps)
+elif rest[:2] == ["deps", "check"]:
+    held = deps / "crates.txt"
+    sys.exit(0 if held.is_file() and held.read_text() == Path(root, "Cargo.lock").read_text() else 1)
 elif rest[:2] == ["deps", "refresh"]:
     if os.environ.get("REFRESH_FAILS"):
         sys.exit("deps-checkout is not on a branch")
@@ -361,6 +364,8 @@ def real_deps(world, tmp_path, monkeypatch):
     def publish(lock, cfg="[deps]\n"):
         (work / "tools").mkdir(exist_ok=True)
         (work / "tools" / "build.cfg").write_text(cfg, encoding="utf-8", newline="")
+        (work / "tools" / "sdk.lock").write_text(f"core deps {'0' * 40} any - https://example.test/r.git\n",
+                                                 encoding="utf-8", newline="")
         (work / "Cargo.lock").write_text(lock, encoding="utf-8", newline="")
         commit_tree(work, "chore: deps configuration")
         build_py(work, "deps", "init")
@@ -388,6 +393,33 @@ def test_push_with_no_deps_folder_refreshes_on_the_deps_branch(real_deps, capsys
     assert git(bare, "rev-parse", "deps") == git(checkout, "rev-parse", "HEAD")
     assert "dep-1.2.3/Cargo.toml" in git(bare, "ls-tree", "-r", "--name-only", "deps", "crates")
     assert remote_main(bare) == git(work, "rev-parse", "HEAD")
+
+
+PINNED = '[deps]\npin = { lock = "tools/sdk.lock", item = "core deps" }\n'
+
+
+@pytest.mark.parametrize("cfg", ["[deps]\n", PINNED], ids=["branch", "pinned"])
+def test_a_lock_change_deps_check_accepts_is_not_refreshed(real_deps, capsys, cfg):
+    work, bare, publish = real_deps
+    checkout = publish(real_lock(), cfg)
+    deps = git(bare, "rev-parse", "deps")
+    change_lock(work, real_lock(edge=True))  # a new edge to a crate already locked
+    assert main("push", "-C", work) == 0, capsys.readouterr()
+    assert "nothing to refresh" in capsys.readouterr().out
+    assert git(bare, "rev-parse", "deps") == deps
+    assert remote_main(bare) == git(work, "rev-parse", "HEAD")
+    assert not checkout.exists()
+
+
+def test_a_pin_that_does_not_cover_is_refreshed_though_the_branch_does(real_deps, capsys):
+    work, bare, publish = real_deps
+    publish(real_lock(), PINNED)
+    empty = git(work, "rev-list", "--max-parents=0", "origin/deps")
+    pins = work / "tools" / "sdk.lock"
+    pins.write_text(f"core deps {empty} any - https://example.test/r.git\n", encoding="utf-8", newline="")
+    change_lock(work, real_lock(edge=True))
+    assert main("push", "-C", work) == 0, capsys.readouterr()
+    assert empty not in git(bare, "show", "main:tools/sdk.lock")
 
 
 def test_a_refused_refresh_after_main_says_what_was_pushed_and_what_was_not(world, tmp_path, capsys, monkeypatch):
