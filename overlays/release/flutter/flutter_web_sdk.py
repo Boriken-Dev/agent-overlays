@@ -9,9 +9,9 @@ Usage:
     flutter_web_sdk.py engine-id --base-engine HASH --source-commit SHA
 
 Build uses the prebuilt host Dart SDK (default CHECKOUT/bin/cache/dart-sdk),
-the committed web sources, and the base release's web zip. The seven library
-rewrites and five compiler invocations follow flutter/web_sdk/BUILD.gn. CanvasKit
-and flutter.js are copied from the base zip. The patch must leave their inputs
+the committed web sources (LF line ends on every platform), and the base release's
+web zip. The seven library rewrites and five compiler invocations follow
+flutter/web_sdk/BUILD.gn. CanvasKit and flutter.js are copied from the base zip. The patch must leave their inputs
 unchanged. --packages can point to the Dart source checkout's package config.
 Otherwise args 2.7.0 and path 1.9.1 are resolved from the installed pub cache.
 Run under a build-slot wrapper to serialize builds on a shared machine.
@@ -163,8 +163,9 @@ def build(a):
     with tempfile.TemporaryDirectory(prefix="flutter-web-sdk-") as tmp:
         work = Path(tmp)
         archive = work / "source.zip"
-        run(["git", "-C", source, "archive", "--format=zip", "-o", archive, revision,
-             "engine/src/flutter/web_sdk", "engine/src/flutter/lib/web_ui/lib",
+        # The committed line ends: git archive otherwise applies the machine's core.autocrlf and core.eol.
+        run(["git", "-C", source, "-c", "core.eol=lf", "-c", "core.autocrlf=false", "archive", "--format=zip",
+             "-o", archive, revision, "engine/src/flutter/web_sdk", "engine/src/flutter/lib/web_ui/lib",
              "engine/src/flutter/third_party/web_test_fonts/lib", "engine/src/flutter/third_party/web_locale_keymap/lib"])
         with zipfile.ZipFile(archive) as z:
             z.extractall(work / "source")
@@ -276,7 +277,7 @@ def publish(a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("build")
+    p = sub.add_parser("build", description="Build the web SDK from the committed sources, with LF line ends on every platform.")
     p.add_argument("--source", required=True)
     p.add_argument("--base-engine", required=True)
     p.add_argument("--out", required=True)

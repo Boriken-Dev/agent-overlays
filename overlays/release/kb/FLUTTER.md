@@ -33,6 +33,7 @@ flutter-web-sdk publish --base-engine BASE --source-branch BRANCH --source-commi
 ```
 
 Compare the baseline with the base release before trusting the patched build. The Dart SDK revision must match `DEPS`.
+The source archive uses LF checkout settings so `libraries.json` keeps its LF line endings.
 The platform dills and DDC SDK are compiled from the rewritten Dart libraries. CanvasKit and Flutter JS assets are copied
 from the base release, so this procedure applies to Dart-only web-engine patches. On Windows, DDC's source locations are
 normalized to the published relative layout. The generated JS retains the compiler's host banner.

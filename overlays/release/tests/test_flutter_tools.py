@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import commit_all, git, init_repo
+
 FLUTTER = Path(__file__).resolve().parents[1] / "flutter"
 ENGINEERING = Path(__file__).resolve().parents[2] / "engineering"
 ENV = dict(os.environ, ENGINEERING_OVERLAY_ROOT=str(ENGINEERING), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
@@ -127,6 +129,34 @@ def test_web_sdk_publish_uploads_verified_base_and_replacement(monkeypatch, tmp_
     assert uploaded[f"flutter__{engine}__flutter-web-sdk.zip"] == web_zip.read_bytes()
     assert b"# Replaced flutter-web-sdk.zip from web-patch" in uploaded["MANIFEST.txt"]
     assert calls[-1] == ("release", "edit")
+
+
+def test_web_sdk_build_takes_the_sources_with_lf_line_ends(monkeypatch, tmp_path: Path) -> None:
+    """A checkout that converts to CRLF on the way out (a Windows default) still builds from LF sources."""
+    web = load_web_sdk()
+    source = init_repo(tmp_path / "flutter")
+    revision = "3" * 40
+    files = {"DEPS": f"'dart_revision': '{revision}'\n", "engine/src/flutter/web_sdk/libraries.json": "{\n}\n"}
+    for folder in ("lib/web_ui/lib", "third_party/web_test_fonts/lib", "third_party/web_locale_keymap/lib"):
+        files[f"engine/src/flutter/{folder}/a.dart"] = "// a\n"
+    for name, text in files.items():
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_bytes(text.encode())
+    commit_all(source)
+    git(source, "config", "core.autocrlf", "true")
+    git(source, "config", "core.eol", "crlf")
+    (source / "bin/cache/dart-sdk").mkdir(parents=True)
+    (source / "bin/cache/dart-sdk/revision").write_bytes(revision.encode())
+    base = tmp_path / "base.zip"
+    zipfile.ZipFile(base, "w").close()
+    real_run = web.run
+    monkeypatch.setattr(web, "run", lambda args, cwd=None: real_run(args, cwd) if args[0] == "git" else None)
+    monkeypatch.setattr(web, "compile_sdk", lambda *_: None)
+    out = tmp_path / "web.zip"
+    web.build(argparse.Namespace(source=source, dart_sdk=None, rev="HEAD", base_zip=base, packages=base, out=out,
+                                 base_engine="1" * 40, target="org/repo"))
+    with zipfile.ZipFile(out) as z:
+        assert z.read("libraries.json") == b"{\n}\n"
 
 
 def test_the_mirror_loads_the_engineering_overlays_scanner() -> None:
