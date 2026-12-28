@@ -129,6 +129,11 @@ to decide, from the values.
 - Found by the platform's convention: `$XDG_CONFIG_HOME` (else
   `~/.config`) on Unix, `%APPDATA%` on Windows, overridable by a flag and by
   `<PROJECT>_CONFIG`.
+- **An application's file is `<app>/<app>.cfg` there, read with `anycfg`**,
+  which takes the format from a `#!` first line, else the default the
+  application sets: TOML (`Options::default_format`). Not
+  `<app>.toml` or `config.yaml`: the name does not fix the format.
+  (**house**)
 
 ## Tests
 

@@ -112,6 +112,8 @@ below was written by hand in one of our projects at least once.
 | keys, accounts, grants | coqui-access providers over a table in the project's database | files; a second account check |
 | sign-in rules | `coqui-access-signin` (`SignInRules`) | rules of our own |
 | an outbound HTTP request | `coqui_syshttp::agent()` (the system's proxy and trust store) | `ureq::get` with bundled roots |
+| a TLS connection that is not HTTP (a console, VNC, a mail or directory server) | `coqui_syshttp::stream::Dialer` (feature `stream`): the system's proxy, one deadline | `tokio-rustls` over a socket of our own |
+| whom to trust, asking a person about a certificate, one accepted certificate | `coqui_sslcontext::{Trust, Tls}`, `Tls::look`: the system's store by default | `webpki-roots`, a `ServerCertVerifier` of our own |
 | a link between our programs, or to an app | `cabuya` over `coqui-transport-web` (WebTransport, WebSocket fallback), guatiao wire values on named streams | WebSocket routes of a web framework, HTTP and JSON between our own programs |
 | HTTP answers for outside clients | one negotiation: wire, JSON, YAML chosen by `Accept` | `json!` answers, rendering then parsing again |
 | a helper program and its messages | `coqui_transport::process` (`Process`, `Control::end`, standard error drained), `frame::LengthPrefix` | `std::process::Command` and framing of our own |

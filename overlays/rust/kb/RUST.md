@@ -382,6 +382,19 @@ Procedure, and steps 4–5 are the ones that are easy to skip and produce no sym
 4. Check line endings **per file** — `crlf` and `lf` both non-zero means mixed.
 5. Re-indent the collapsed let-chain blocks.
 
+## ARM64 Linux: link with lld
+
+On `aarch64-unknown-linux-gnu` Rust links with GNU `ld`, which took 2 GB of memory and over 8 minutes for each large
+test binary; on x86-64 Linux it links with `rust-lld` by itself. To switch without building anything again, make a folder
+that holds a link named `ld` to `ld.lld` and set `COMPILER_PATH` to that folder in cargo's environment: `gcc` looks for
+`ld` there first, and since no rustc flag changes, cargo rebuilds nothing.
+
+```bash
+mkdir -p ~/.local/lib/lld-as-ld
+ln -s "$(command -v ld.lld)" ~/.local/lib/lld-as-ld/ld
+COMPILER_PATH=~/.local/lib/lld-as-ld cargo test
+```
+
 ## Android — a separate note
 
 Cross-compiling Rust for Android fails in Android-specific ways: cc-rs cannot find the NDK's API-versioned
