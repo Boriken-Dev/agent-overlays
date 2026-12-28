@@ -29,6 +29,12 @@ A repository that implements the public agent-folder convention (reads `.agents/
 The report prints `ALLOWED <n> by entry <k>` and warns `STALE` for a phrase that matched nothing. Full rules:
 `kb/LEAKS.md`.
 
+## One false hit
+
+A repository's private `.agents/leak-check.toml` lets one text through in one place with `[[allow]]`: `files` (a glob),
+`class` (a built-in class, `personal marker` or an infra rule's id), `match` (the exact text) and `reason`. Paths into
+the private store and credential rules can never be allowed. Full rules: `kb/LEAKS.md`.
+
 ## Co-author trailers, opt-in
 
 Every attribution is a hit by default. A repository's private `.agents/leak-check.toml` may set

@@ -1038,6 +1038,104 @@ class AllowFileInMessages(Base):
         self.assertIn(".agents path", out)
 
 
+class PrivateAllowEntries(Base):
+    """`[[allow]]` in the private leak-check.toml: one text of one class in the files of one glob."""
+
+    OS_NAME = "Plan" + " 9"
+
+    def entry(self, cls: str, match: str, files: str = "data/**", reason: str = "public data") -> str:
+        return "[[allow]]\nfiles = %s\nclass = %s\nmatch = %s\nreason = %s\n" % tuple(
+            map(json.dumps, (files, cls, match, reason)))
+
+    def crate(self, toml: str, *files: tuple[str, str]) -> Path:
+        crate = self.repo((".gitignore", NOTES + "\n"), *files)
+        write(crate / NOTES / leak_check.EXEMPTIONS_NAME, toml)
+        return crate
+
+    def three(self) -> str:
+        return (self.entry("personal marker", MARKER, reason="a service name") + self.entry(INFRA_ID, INFRA_HIT)
+                + self.entry("plan label", self.OS_NAME, reason="the operating system"))
+
+    def test_the_allowed_text_passes_and_each_entry_is_counted(self) -> None:
+        crate = self.crate(self.three(), ("data/services.txt", "%s 465/tcp\n%s cpu port\n%s %s\n"
+                                          % (MARKER, self.OS_NAME, INFRA_HIT, INFRA_HIT)))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        self.assertIn("ALLOWED 1 by leak-check.toml entry 1: a service name", out)
+        self.assertIn("ALLOWED 2 by leak-check.toml entry 2: public data", out)
+        self.assertIn("ALLOWED 1 by leak-check.toml entry 3: the operating system", out)
+        self.assertIn("4 occurrences allowed by leak-check.toml", out.strip().splitlines()[-1])
+        self.assertNotIn("STALE", out)
+
+    def test_another_file_or_another_text_of_the_class_is_still_a_hit(self) -> None:
+        crate = self.crate(self.three(), ("src/a.txt", "%s\n%s\n" % (MARKER, self.OS_NAME)),
+                           ("data/b.txt", "%s then %s\n" % (self.OS_NAME, PLAN_LABEL)))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertIn("src/a.txt:1: personal marker %r" % MARKER, out)
+        self.assertIn("src/a.txt:2: plan label %r" % self.OS_NAME, out)
+        self.assertIn("data/b.txt:1: plan label %r" % PLAN_LABEL, out)
+        self.assertNotIn("data/b.txt:1: plan label %r" % self.OS_NAME, out)
+
+    def test_an_entry_that_matched_nothing_is_stale(self) -> None:
+        crate = self.crate(self.three(), ("data/a.txt", "%s\n" % self.OS_NAME))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        self.assertIn("STALE leak-check.toml: entry 1 personal marker %r matched nothing in its files" % MARKER, out)
+        self.assertNotIn("entry 3 plan label %r matched nothing" % self.OS_NAME, out)
+
+    def test_a_path_into_the_private_store_can_never_be_allowed(self) -> None:
+        for cls, match in (("private store path", NOTES + "/plans"), (".agents path", NOTES + "/plans")):
+            with self.subTest(cls=cls):
+                crate = self.crate(self.entry(cls, match), ("data/a.txt", "x\n"))
+                code, out = run(str(crate), "--plans", str(self.empty_plans()), stderr=True)
+                self.assertEqual(code, leak_check.EXIT_USAGE, out)
+                self.assertIn("never allowed", out)
+        strict = "[agents_paths]\nallow = []\n" + self.entry(".agents path", NOTES + "/skills")
+        crate = self.crate(strict, ("data/a.txt", "%s/skills\n" % NOTES))
+        code, out = self.scan(crate)
+        self.assertIn("data/a.txt:1: private store path", out)
+
+    def test_an_agents_path_can_be_allowed_like_any_class(self) -> None:
+        crate = self.crate(self.entry(".agents path", NOTES + "/skills"),
+                           ("data/a.txt", "%s/skills\n" % NOTES), ("data/b.txt", "%s/hooks.json\n" % NOTES))
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertNotIn("data/a.txt:1", out)
+        self.assertIn("data/b.txt:1: .agents path", out)
+
+    def test_a_credential_rule_can_never_be_allowed(self) -> None:
+        for rule in ({"id": "ci-token", "regex": INFRA_RE}, {"id": "admin-login", "regex": INFRA_RE, "credential": True}):
+            with self.subTest(rule=rule["id"]):
+                write(self.patterns, json.dumps({"personal": [MARKER], "infra": [rule]}))
+                crate = self.crate(self.entry(rule["id"], INFRA_HIT), ("data/a.txt", "x\n"))
+                code, out = run(str(crate), "--plans", str(self.empty_plans()), stderr=True)
+                self.assertEqual(code, leak_check.EXIT_USAGE, out)
+                self.assertIn("credential", out)
+                self.assertIn("never allowed", out)
+
+    def test_an_incomplete_or_unknown_entry_is_a_usage_error(self) -> None:
+        good = self.entry("plan label", self.OS_NAME)
+        for bad in (good.replace('reason = "public data"\n', ""), good.replace('files = "data/**"\n', ""),
+                    good.replace("plan label", "plan lable"), good.replace('"public data"', '" "')):
+            with self.subTest(bad=bad):
+                crate = self.crate(bad, ("data/a.txt", "x\n"))
+                code, out = run(str(crate), "--plans", str(self.empty_plans()), stderr=True)
+                self.assertEqual(code, leak_check.EXIT_USAGE, out)
+
+    def test_a_file_version_of_an_unpushed_commit_is_allowed_too_and_a_message_is_not(self) -> None:
+        crate = self.crate(self.three(), ("data/a.txt", "%s\n" % self.OS_NAME))
+        git(crate, "add", ".")
+        git(crate, "commit", "-qm", "data")
+        write(crate / "data/a.txt", "gone\n")
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_OK, out)
+        git(crate, "commit", "-qam", "drop %s" % self.OS_NAME)
+        code, out = self.scan(crate)
+        self.assertEqual(code, leak_check.EXIT_HITS, out)
+        self.assertIn(": plan label %r" % self.OS_NAME, out)
+
+
 class ExemptionsElsewhere(Base):
     """A checkout without its own private folder takes the file of the repository it is a checkout of."""
 

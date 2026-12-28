@@ -100,6 +100,28 @@ A `Co-Authored-By:` trailer is then not a hit unless its own line carries the wo
 "session". A `*-Session:` trailer, a session link and a "Generated with" footer are
 hits whatever the option says. Absent or `false`, every attribution is a hit.
 
+### One text in one place that is not a leak
+
+Public data can read like a private word: a service's name in a copy of a registry, a plan-like label that names an
+operating system. An exemption would drop the whole class, so the same private file takes `[[allow]]` entries:
+
+```toml
+[[allow]]
+files  = "data/**"                 # one glob (`**` crosses directories, `*` does not)
+class  = "plan label"              # a built-in class, "personal marker", or an infra rule's id
+match  = "Plan N"                  # the exact text of the hit, here with N for the number
+reason = "the registry's own text" # required
+```
+
+- Only that text, of that class, in those files is let through; every other text on the same line is still looked at.
+  For `.agents path` the text is `.agents` or `.agents/<one name>`.
+- The built-in classes are those of `exempt`, and `personal marker`. A commit message has no file, so no entry covers it.
+- The report prints `ALLOWED <n> by leak-check.toml entry <k>: <reason>` and warns `STALE` for an entry that matched
+  nothing.
+- A path into the private store is never allowed, and nor is a credential: an infra rule that says
+  `"credential": true`, or whose id holds `credential`, `password`, `secret`, `token` or `key` (in any case), can be
+  named by no entry. A malformed or refused entry is exit 2.
+
 ### A repository that implements the public `.agents` convention
 
 Some repositories read or describe an agent's project folder (`.agents/skills`, `.agents/AGENTS.md`,
@@ -154,6 +176,8 @@ Those go in `audit_patterns.local.json` in the agent store
 
 - `*.local.*` keeps the file out of every repository. It is never committed
   and never copied into shared configuration.
+- A rule that finds credentials says `"credential": true` (or has `credential`, `password`, `secret`, `token` or `key`
+  in its id): no `[[allow]]` entry can let its hits through.
 - An `infra` regex needs explicit boundaries and should match only what is
   yours: a rule that fires on ordinary words or on documentation address
   ranges gets ignored, and then it protects nothing.

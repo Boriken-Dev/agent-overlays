@@ -100,6 +100,23 @@ A path into the private store (``.agents/`` followed by ``plans``, ``findings``,
 a file matching an ``allow`` glob (``**`` crosses directories, ``*`` does not, a trailing ``/`` means everything
 below it): a tool that keeps its own files in a directory of that name may describe it there.
 
+One hit that is not one: ``[[allow]]``
+--------------------------------------
+Public data can read like a private word (a service's name in a registry copy, "Plan" and a number naming something
+else). The same private file lets one text of one class through in the files of one glob::
+
+    [[allow]]
+    files  = "data/**"                 # one glob, as `[agents_paths] allow`
+    class  = "plan label"              # a class above, "personal marker", or an infra rule's id
+    match  = "Plan N"                  # the hit's exact text, N the number (".agents path": `.agents[/<name>]`)
+    reason = "the registry's own text" # required
+
+Every other text of the class, and that text in any other file, is still a hit; commit messages have no file and are
+not covered. The report counts what each entry allowed (``ALLOWED <n> by leak-check.toml entry <k>``) and warns
+``STALE`` for one that matched nothing. A path into the private store is never allowed, nor a credential: an infra
+rule that says ``"credential": true``, or whose id holds credential, password, secret, token or key, can be named by
+no entry (exit 2).
+
 Public `.agents` convention: ``.leak-check-allow``
 --------------------------------------------------
 A repository that implements the public agent-folder convention (it reads ``.agents/skills``,
@@ -131,6 +148,8 @@ Every key is optional::
                 "why": "one line: why this must not reach a consumer",
                 "regex": "(?<![0-9A-Za-z_])(?:buildhost|labsrv)(?![0-9A-Za-z_])",
                 "ignorecase": true}]}
+
+An infra rule that finds credentials may say ``"credential": true`` (see ``[[allow]]``).
 
 ``personal`` entries are literal substrings. Each ``public_allowlist`` entry is
 blanked from a line before matching, so a published organisation name inside a
@@ -228,7 +247,7 @@ PRUNE_DIRS = {
 # (`cfg.agents`, `Set().agents`) or a relative import (`from ..agents`), and
 # right after `from ` a relative import of a module named `agents`: not a path.
 AGENTS_RE = re.compile(r"(?<![\w.)])(?<!from )\.agents\b")
-PHASE_RE = re.compile(r"\bPhase [0-9]")
+PHASE_RE = re.compile(r"\bPhase [0-9]+")
 # The bare form needs the boundary and exactly two digits, or it fires on
 # ordinary identifiers: a register name, a hex literal, `AMD64`.
 DECISION_RE = re.compile(r"\[\[D[0-9]{2}\]\]|(?<![0-9A-Za-z_])D[0-9]{2}\b")
@@ -773,10 +792,13 @@ def never_allowed(segment: str) -> bool:
 
 
 class AllowEntry:
-    def __init__(self, files: list[str], phrases: list[str], reason: str) -> None:
+    """One `[[allow]]`: texts of one class of hit in the files its globs match, and how often each was let through."""
+
+    def __init__(self, files: list[str], phrases: list[str], reason: str, cls: str = ".agents path") -> None:
         self.files = [glob_regex(g) for g in files]
         self.phrases = phrases
         self.reason = reason
+        self.cls = cls
         self.used = {p: 0 for p in phrases}
 
     def count(self) -> int:
@@ -784,11 +806,21 @@ class AllowEntry:
 
 
 class AllowFile:
-    """The committed `.leak-check-allow`: which occurrences of `.agents` are the public convention."""
+    """Entries of the committed `.leak-check-allow` (which occurrences of `.agents` are the public convention) or of
+    the private `leak-check.toml` (`load_private_allow`)."""
 
     def __init__(self, path: Path, entries: list[AllowEntry]) -> None:
         self.path = path
         self.entries = entries
+
+    def allows(self, rel: str, cls: str, text: str) -> bool:
+        """Whether an entry lets this hit of class `cls` in `rel` through; counted on the entry."""
+        rel = rel.replace("\\", "/")
+        for entry in self.entries:
+            if entry.cls == cls and text in entry.used and any(g.match(rel) for g in entry.files):
+                entry.used[text] += 1
+                return True
+        return False
 
     def unallowed(self, rel: str | None, line: str) -> int:
         """Occurrences of `.agents` in `line` that no entry allows; allowed ones are counted on their entry.
@@ -859,6 +891,59 @@ def load_allow(repo: Path) -> AllowFile | None:
                 raise UsageError("%s: phrase %r names a folder of the private store, which is never allowed"
                                  % (where, p))
         entries.append(AllowEntry(files, phrases, reason.strip()))
+    return AllowFile(path, entries)
+
+
+#: A rule whose id holds one of these, or that says `"credential": true`, finds credentials: nothing allows its hits.
+CREDENTIAL_WORDS = ("credential", "password", "secret", "token", "key")
+#: The built-in classes an entry of the private file may name, beside the infra rule ids.
+ALLOWABLE = EXEMPTABLE + ("personal marker",)
+
+
+def infra_ids(patterns: Path) -> tuple[set[str], set[str]]:
+    """(every infra rule id of the pattern file, those that find credentials); empty when it cannot be read, which
+    `load_infra_rules` reports."""
+    try:
+        raw = json.loads(patterns.read_text(encoding="utf-8")).get("infra", [])
+        rules = [(str(e.get("id") or "infra[%d]" % i), e.get("credential")) for i, e in enumerate(raw)
+                 if isinstance(e, dict)]
+    except (ValueError, OSError, AttributeError, TypeError):
+        return set(), set()
+    credential = {rule for rule, flag in rules if flag is True or any(w in rule.lower() for w in CREDENTIAL_WORDS)}
+    return {rule for rule, _ in rules}, credential
+
+
+def load_private_allow(repo: Path, patterns: Path) -> AllowFile | None:
+    """The `[[allow]]` tables of the repository's private `leak-check.toml`: `files` (a glob), `class` (of
+    `ALLOWABLE`, or an infra rule's id), `match` (the exact text of the hit) and `reason`. UsageError on a malformed
+    one, and on one that would allow a path into the private store or a credential."""
+    data, path = _read_exemptions_file(repo)
+    raw = data.get("allow")
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(e, dict) for e in raw):
+        raise UsageError("%s: `allow` must be [[allow]] tables" % path)
+    ids, credential = infra_ids(patterns)
+    entries: list[AllowEntry] = []
+    for i, e in enumerate(raw, 1):
+        where = "%s: [[allow]] #%d" % (path, i)
+        if set(e) != {"files", "class", "match", "reason"} or not all(isinstance(v, str) and v.strip()
+                                                                     for v in e.values()):
+            raise UsageError("%s takes `files`, `class`, `match` and `reason`, each a non-empty string" % where)
+        cls, match = e["class"], e["match"]
+        if cls == PRIVATE_STORE_HIT:
+            raise UsageError("%s: a path into the private store is never allowed" % where)
+        if cls in credential or (cls not in ALLOWABLE and any(w in cls.lower() for w in CREDENTIAL_WORDS)):
+            raise UsageError("%s: %r is a credential rule, and a credential is never allowed" % (where, cls))
+        if cls not in ALLOWABLE and ids and cls not in ids:
+            raise UsageError("%s: unknown class %r; the built-in ones are %s, else an infra rule's id"
+                             % (where, cls, ", ".join(repr(k) for k in ALLOWABLE)))
+        if cls == ".agents path":
+            match = match.replace("\\", "/")
+            if not PHRASE_RE.match(match) or (match != ".agents" and never_allowed(match.split("/", 1)[1])):
+                raise UsageError("%s: `match` must be `.agents` or `.agents/<one name>`; a folder of the private store "
+                                 "is never allowed" % where)
+        entries.append(AllowEntry([e["files"]], [match], e["reason"].strip(), cls))
     return AllowFile(path, entries)
 
 
@@ -1143,10 +1228,12 @@ def scan_tree(repo: Path, files: list[str], plan_re, generic_re,
               own: list[str] | None = None,
               agents_allow: list[str] | None = None,
               allow: AllowFile | None = None,
-              load=None):
+              load=None,
+              private: AllowFile | None = None):
     """(hits, warnings, files read, files skipped). `load(rel)` gives a file's bytes in place of the tree's.
 
-    `allow` is the committed `.leak-check-allow` (`load_allow`); it counts what it allows on its entries.
+    `allow` is the committed `.leak-check-allow` (`load_allow`) and `private` the entries of the repository's own
+    `leak-check.toml` (`load_private_allow`); both count what they allow on their entries.
 
     `agents_allow` is `[agents_paths] allow` (None: the ordinary rule, see `load_agents_paths`).
 
@@ -1162,6 +1249,12 @@ def scan_tree(repo: Path, files: list[str], plan_re, generic_re,
     allow_res = [glob_regex(g) for g in (agents_allow or [])]
     read = 0
     skipped = 0
+
+    def standing(rel: str, cls: str, matches) -> "re.Match | None":
+        """The first of a line's matches that no private entry allows; every allowed one is counted."""
+        left = [m for m in matches if private is None or not private.allows(rel, cls, m.group(0))]
+        return left[0] if left else None
+
     for rel in files:
         path = repo / rel
         if path.name in SKIP_NAMES:
@@ -1184,10 +1277,11 @@ def scan_tree(repo: Path, files: list[str], plan_re, generic_re,
             if personal:
                 personal_probe = own_re.sub("", probe) if own_re else probe
                 for marker in personal:
-                    if marker in personal_probe:
+                    if marker in personal_probe and standing(
+                            rel, "personal marker", re.finditer(re.escape(marker), personal_probe)):
                         hits.append("%s: personal marker %r" % (where, marker))
             for rule_id, rule_re in infra:
-                match = rule_re.search(probe)
+                match = standing(rel, rule_id, rule_re.finditer(probe))
                 if match:
                     hits.append("%s: internal infra [%s] %r"
                                 % (where, rule_id, match.group(0)))
@@ -1195,26 +1289,30 @@ def scan_tree(repo: Path, files: list[str], plan_re, generic_re,
                 shown = line
                 if path.name in MANIFEST_NAMES:
                     shown = AGENTS_EXCLUSION_RE.sub("", line)
-                if allow is not None and allow.unallowed(rel, shown) == 0:
+                store = agents_allow is not None and PRIVATE_STORE_RE.search(line) is not None
+                entries = allow.entries if allow is not None else []
+                if private is not None and not store:  # nothing of the private file waives a path into the store
+                    entries = entries + [e for e in private.entries if e.cls == ".agents path"]
+                if entries and AllowFile(None, entries).unallowed(rel, shown) == 0:
                     pass
-                elif agents_allow is not None and PRIVATE_STORE_RE.search(line):
+                elif store:
                     hits.append("%s: %s" % (where, PRIVATE_STORE_HIT))
                 elif not any(rx.match(rel.replace("\\", "/")) for rx in allow_res):
                     hits.append("%s: .agents path" % where)
-            if PHASE_RE.search(line):
+            if standing(rel, "'Phase N'", PHASE_RE.finditer(line)):
                 hits.append("%s: 'Phase N'" % where)
-            match = DECISION_RE.search(line)
+            match = standing(rel, "decision id", DECISION_RE.finditer(line))
             if match:
                 hits.append("%s: decision id %r" % (where, match.group(0)))
-            match = PLAN_LABEL_RE.search(line)
+            match = standing(rel, "plan label", PLAN_LABEL_RE.finditer(line))
             if match:
                 hits.append("%s: plan label %r" % (where, match.group(0)))
             if plan_re:
-                match = plan_re.search(line)
+                match = standing(rel, "plan basename", plan_re.finditer(line))
                 if match:
                     hits.append("%s: plan basename %r" % (where, match.group(0)))
             if generic_re:
-                match = generic_re.search(line)
+                match = standing(rel, "plan basename", generic_re.finditer(line))
                 if match:
                     warnings.append("%s: generic plan basename %r "
                                     "(judge: may be a real public filename)"
@@ -1281,6 +1379,8 @@ class LeakCheck(LoggingArgs, Cmd):
             self._exempt, self._exempt_path = load_exemptions(repo)
             self._allow_coauthor = load_allow_model_coauthor(repo)
             public = load_public_names(repo)
+            patterns_file = personal_patterns_path(self.patterns or None)
+            private = load_private_allow(repo, patterns_file)
         except UsageError as exc:
             print("exempt:   UNUSABLE -- %s" % exc, file=sys.stderr)
             return EXIT_USAGE
@@ -1315,7 +1415,6 @@ class LeakCheck(LoggingArgs, Cmd):
         if self.commits_only:
             return self._commit_messages(repo, alternation(distinctive))
 
-        patterns_file = personal_patterns_path(self.patterns or None)
         personal, allowlist, personal_gap = load_personal_patterns(patterns_file)
         print("personal: %s"
               % (personal_gap if personal_gap
@@ -1358,9 +1457,12 @@ class LeakCheck(LoggingArgs, Cmd):
         if allow is not None:
             print("allow:    %d entr%s from %s" % (len(allow.entries), "y" if len(allow.entries) == 1 else "ies",
                                                     allow.path))
+        if private is not None:
+            print("allow:    %d entr%s from %s" % (len(private.entries), "y" if len(private.entries) == 1 else "ies",
+                                                    private.path))
         hits, warnings, read, skipped = scan_tree(
             repo, files, alternation(distinctive), alternation(generic),
-            personal, allowlist, infra, own=own, agents_allow=agents_allow, allow=allow)
+            personal, allowlist, infra, own=own, agents_allow=agents_allow, allow=allow, private=private)
         commit_hits: list[tuple[str, str, str]] = []
         commits = checked = blobs = 0
         if is_git_worktree(repo):
@@ -1369,10 +1471,12 @@ class LeakCheck(LoggingArgs, Cmd):
                 repo, alternation(distinctive), self.full, self._allow_coauthor, allow, revs)
             # An allowance's counts are about the tree, so history counts on its own copy.
             history_allow = load_allow(repo)
+            history_private = load_private_allow(repo, patterns_file)
 
             def scan(paths, load):
                 return scan_tree(repo, paths, alternation(distinctive), None, personal, allowlist, infra,
-                                 own=own, agents_allow=agents_allow, allow=history_allow, load=load)[0]
+                                 own=own, agents_allow=agents_allow, allow=history_allow, load=load,
+                                 private=history_private)[0]
 
             try:
                 added, blobs = history_hits(repo, hits, revs, scan)
@@ -1399,18 +1503,8 @@ class LeakCheck(LoggingArgs, Cmd):
         for sha, kind, text in commit_hits:
             print("%scommit %s: %s %r" % (tag, sha, kind, text))
         self._print_exempted(exempted)
-        allowed_total = 0
-        if allow is not None:
-            for k, entry in enumerate(allow.entries, 1):
-                if entry.count():
-                    allowed_total += entry.count()
-                    print("ALLOWED %d by entry %d: %s (%s)" % (
-                        entry.count(), k, entry.reason,
-                        ", ".join("%s x%d" % (p, n) for p, n in entry.used.items() if n)))
-                for p, n in entry.used.items():
-                    if not n:
-                        warnings.append("STALE %s: entry %d phrase %r matched nothing in its files"
-                                        % (allow.path.name, k, p))
+        allowed_total = self._print_allowed(allow, "entry", warnings)
+        private_total = self._print_allowed(private, "%s entry" % EXEMPTIONS_NAME, warnings)
         for line in warnings:
             print("WARN %s%s" % (tag, line))
         if optout_state == "refused":
@@ -1442,9 +1536,9 @@ class LeakCheck(LoggingArgs, Cmd):
         if warnings:
             suffix += " [%d warning%s]" % (len(warnings), "" if len(warnings) == 1 else "s")
         suffix += self._exempt_suffix(exempted)
-        if allowed_total:
-            suffix += " [%d occurrence%s allowed by %s]" % (
-                allowed_total, "" if allowed_total == 1 else "s", ALLOW_NAME)
+        for total_by, name in ((allowed_total, ALLOW_NAME), (private_total, EXEMPTIONS_NAME)):
+            if total_by:
+                suffix += " [%d occurrence%s allowed by %s]" % (total_by, "" if total_by == 1 else "s", name)
         if empty:
             suffix += " [INCOMPLETE: %s not checked]" % ", ".join(empty)
         if total and optout_state == "honoured":
@@ -1552,6 +1646,26 @@ class LeakCheck(LoggingArgs, Cmd):
             return EXIT_HITS
         print("\nPASS%s [commit messages only; the tree was NOT scanned]" % suffix)
         return EXIT_OK
+
+    @staticmethod
+    def _print_allowed(allow: AllowFile | None, by: str, warnings: list[str]) -> int:
+        """Say what each entry allowed, add a STALE warning for what matched nothing, and return the total."""
+        if allow is None:
+            return 0
+        total = 0
+        public = allow.path.name == ALLOW_NAME
+        for k, entry in enumerate(allow.entries, 1):
+            named = (lambda p: p) if public else (lambda p: "%s %r" % (entry.cls, p))
+            if entry.count():
+                total += entry.count()
+                print("ALLOWED %d by %s %d: %s (%s)" % (
+                    entry.count(), by, k, entry.reason,
+                    ", ".join("%s x%d" % (named(p), n) for p, n in entry.used.items() if n)))
+            for p, n in entry.used.items():
+                if not n:
+                    warnings.append("STALE %s: entry %d %s matched nothing in its files"
+                                    % (allow.path.name, k, "phrase %r" % p if public else named(p)))
+        return total
 
     @staticmethod
     def _print_exempted(exempted) -> None:
