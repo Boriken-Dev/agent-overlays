@@ -148,6 +148,9 @@ into `[wsl] home`/`gate_NAME`, each step runs there with `CARGO_TARGET_DIR` set 
 passes `[wsl] target_max_gb`; the clone is removed. The gate never runs `fstrim`: the distribution is shared, and a
 trim ends any chance of recovering what another session deleted by mistake.
 
+Work in the distribution takes the same memory and CPU as the Windows builds beside it. Hold a heavy run there that no
+gate starts to a few cores (`taskset -c 0-4 CMD`), and look at `build-slot --status` first.
+
 `git archive` stamps files with the commit time, which can be older than the last build, so cargo would not see the
 change. The commit built and, for each file and folder, when its content last changed are kept beside the target
 (`gate_NAME-target.built-tree`), and each unpacked file gets that time: what differs from the last commit built gets the

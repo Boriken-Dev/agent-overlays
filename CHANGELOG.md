@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- engineering: `build-slot` ends at once on a command that is not found, without queueing.
+- engineering: `build-slot` does not count a process over ten minutes old that uses no CPU (Windows, Linux and WSL).
+- engineering: `gate` makes its log folder again when it has been removed, and says which folder it uses.
+- engineering: `gate` says when it reads the main checkout's `.agents/agent-tools.toml`, and record providers read it from there too.
+- engineering: `gate wsl` makes cargo rebuild what changed since the last build in the kept target.
+- engineering: `leak-check` reads plan names from status folders, and from the main checkout in a linked worktree.
+- engineering: `leak-check` no longer matches a longer phase number against a shorter allowed one.
 - private-sync: `private-sync sync` pulls and pushes the branch checked out in the folder it is given, and undoes a pull that conflicts: nothing is committed and it exits 1.
 - private-sync: the `session-start` hook undoes a pull that conflicts, links from the local copy and still exits 0.
 - private-sync: `private-sync link` links a linked git worktree's `.agents` to the main checkout's, and makes no store branch for it unless a name is given.
@@ -37,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- engineering: `build-slot --status` (`--json`) shows the running builds, who waits and what a new build is short of.
+- engineering: `leak-check` takes `[[allow]]` entries in the private `leak-check.toml`, each for one text of one class in the files of one glob, with a reason.
 - private-sync: new stores keep `*.rs *.dart *.ts *.js *.c *.h *.go *.lock *.patch` and leave out `target/` and `node_modules/`.
 - rust: the reference `release.yaml` gates a release on an mdBook guide's build and dispatches `docs.yaml` at the tag.
 - rust: the standards name `coqui_syshttp::stream::Dialer` and `coqui_sslcontext` for TLS that is not HTTP, and `<app>/<app>.cfg` for an application's file; `RUST.md` says how to link with lld on ARM64 Linux.
