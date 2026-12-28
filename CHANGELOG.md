@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - private-sync: `private-sync link` links a linked git worktree's `.agents` to the main checkout's, and makes no store branch for it unless a name is given.
 - private-sync: `private-sync link` and `sync` list the files the ignore rules leave out and the kept types an existing ignore file lacks.
 - release: `build.py deps` adds a missing deps checkout on a local deps branch, reuses a worktree that has it, finds `REPO-deps` beside the main checkout from a linked worktree, and fast-forwards a checkout on that branch.
+- release: `repo-guard push --branch` does not leak-check the deps branch, which holds other people's packages.
 - release: `repo-guard push` refused after something went out says what was pushed and what was not.
 - release: `repo-guard push` refreshes deps only when `build.py deps check` fails.
 - release: `flutter_web_sdk.py build` takes the web sources with LF line ends on every platform.

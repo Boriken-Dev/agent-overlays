@@ -97,7 +97,9 @@ repo-guard watch  [-C DIR] [--timeout S] [--find-timeout S] [--every S] [REF]
   `[[deps.tree]]` `pin` and `[deps.cdn] index`. With nothing to push it still runs the checks. A `push` refused after
   something went out exits 1 and ends with `pushed: BRANCH SHA, ...; not pushed: ...`.
 - `push --branch NAME` pushes HEAD to `NAME` instead, with the same checks and fast-forward rule against `REMOTE/NAME` (a
-  new branch has every commit not yet on the remote checked): a deps branch of a repository without `tools/build.py`.
+  new branch has every commit not yet on the remote checked): a deps branch of a repository without `tools/build.py`. The deps
+  branch (`[deps] branch` in `tools/build.cfg`, else `deps`) is not read by `leak-check`, as with `deps`: it holds other
+  people's packages.
 - `deps` runs `tools/build.py deps refresh`, scans the deps checkout, pushes the deps branch and then main, and appends a line to
   `[repo_guard] log`.
 - `ci` tags `REF` (default main) as `ci-TOPIC-<UTC yyyymmddHHMMSS>`, pushes it, waits for the run through the release host,

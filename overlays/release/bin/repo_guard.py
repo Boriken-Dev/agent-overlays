@@ -19,6 +19,8 @@ A `push` refused after something went out exits 1 and ends with `pushed: ...; no
 
 `push --branch NAME` pushes HEAD to NAME instead (a deps branch a repository fills itself), with the same checks
 and the same fast-forward rule against REMOTE/NAME; a new branch has every commit not yet on the remote checked.
+The deps branch (`[deps] branch` in `tools/build.cfg`, else `deps`) is not read by `leak-check`: it holds other people's
+packages.
 
 `deps` runs `tools/build.py deps refresh`, scans the deps checkout, pushes the deps branch and then main, and
 appends one line to the `log` file when one is set.
@@ -382,9 +384,12 @@ def push_report(guard: Guard) -> str:
     return f"pushed: {', '.join(guard.pushed)}; not pushed: {', '.join(left) or 'nothing'}"
 
 
-def check_push(guard: Guard, upstream: str, before: str | None, head: str) -> None:
+def check_push(guard: Guard, upstream: str, before: str | None, head: str, vendored: bool = False) -> None:
     """Everything a push passes: a clean tree, a fast-forward of `upstream` (at `before`; None when it does not
-    exist yet), the commits, `leak-check`, the blob scan and the project's own commands."""
+    exist yet), the commits, `leak-check`, the blob scan and the project's own commands.
+
+    A `vendored` tree skips `leak-check`, as `deps` does: other people's packages hold addresses and names that are not ours.
+    """
     repo = guard.repo
     if git(repo, "status", "--porcelain", "--untracked-files=no"):
         raise Refused(f"{repo} has uncommitted changes")
@@ -393,7 +398,8 @@ def check_push(guard: Guard, upstream: str, before: str | None, head: str) -> No
         raise Refused(f"HEAD is not a fast-forward of {upstream}")
     if head != before:
         check_commits(guard, [f"{before}..{head}"] if before else [head, "--not", f"--remotes={guard.remote}"])
-    leak_check(guard)
+    if not vendored:
+        leak_check(guard)
     blob_scan(guard, "--all-refs")
     for extra in guard.config.get("repo_guard", "pre_push", []):
         run(extra if isinstance(extra, list) else shlex.split(extra), cwd=repo)
@@ -409,7 +415,7 @@ def push_branch(guard: Guard, branch: str) -> None:
                 check=False, capture=True)
     before = found.stdout.strip() if found.returncode == 0 else None
     head = git(repo, "rev-parse", "HEAD")
-    check_push(guard, upstream, before, head)
+    check_push(guard, upstream, before, head, vendored=branch == guard.deps_branch())
     if head == before:
         print(f"nothing to push: {branch} is {git(repo, 'log', '--oneline', '-1', upstream)}")
         return

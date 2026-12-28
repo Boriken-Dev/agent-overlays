@@ -701,7 +701,35 @@ def test_push_branch_runs_the_same_checks(world, capsys, monkeypatch):
     git(work, "reset", "-q", "--hard", "HEAD~1")
     commit_file(work, "d.txt", "chore: deps")
     monkeypatch.setenv("LEAK_VERDICT", "FAIL (1 hits)")
+    assert main("push", "-C", work, "--branch", "topic") == 1
+    assert "leak-check" in capsys.readouterr().err
+    assert git(bare, "branch", "--list", "topic") == ""
+
+
+@pytest.mark.parametrize(("cfg", "branch"), [("", "deps"), ('[deps]\nbranch = "vendor"\n', "vendor")], ids=["default", "named"])
+def test_push_branch_does_not_leak_check_the_deps_branch(world, monkeypatch, cfg, branch):
+    work, bare = world
+    if cfg:
+        (work / "tools").mkdir(exist_ok=True)
+        (work / "tools" / "build.cfg").write_bytes(cfg.encode())
+        git(work, "add", "tools/build.cfg")
+    tip = commit_file(work, "d.txt", "chore: deps")
+    monkeypatch.setenv("LEAK_VERDICT", "FAIL (122 hits)")
+    assert main("push", "-C", work, "--branch", branch) == 0
+    assert git(bare, "rev-parse", branch) == tip
+    assert main("push", "-C", work, "--branch", "other") == 1
+
+
+def test_push_branch_still_scans_the_blobs_of_the_deps_branch(world, monkeypatch, capsys):
+    work, bare = world
+    commit_file(work, "d.txt", "chore: deps")
+
+    def refuse(*_args, **_kwargs):
+        raise guard.Refused("blob scan: 1 hit")
+
+    monkeypatch.setattr(guard, "blob_scan", refuse)
     assert main("push", "-C", work, "--branch", "deps") == 1
+    assert "blob scan" in capsys.readouterr().err
     assert git(bare, "branch", "--list", "deps") == ""
 
 
