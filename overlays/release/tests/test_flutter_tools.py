@@ -159,6 +159,52 @@ def test_web_sdk_build_takes_the_sources_with_lf_line_ends(monkeypatch, tmp_path
         assert z.read("libraries.json") == b"{\n}\n"
 
 
+@pytest.mark.parametrize("platform", ["web", "windows"])
+@pytest.mark.parametrize("stamp, refused", [
+    ("e" * 40 + "\n", None),
+    ("a line of the container's start-up\r\n" + "e" * 40 + "\r\n", None),
+    ("f" * 40 + "\n", "holds engine " + "f" * 40),
+    (None, "holds engine nothing"),
+])
+def test_an_image_is_held_to_its_engine_stamp_not_to_the_hash_flutter_works_out(
+        monkeypatch, tmp_path: Path, capsys, platform: str, stamp: str | None, refused: str | None) -> None:
+    spec = importlib.util.spec_from_file_location("flutter_sdk_under_test", FLUTTER / "flutter_sdk.py")
+    sdk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sdk)
+
+    class Served:
+        stdout = iter(["FLUTTER_STORAGE_BASE_URL=http://127.0.0.1:1234\n"])
+
+        def terminate(self) -> None:
+            pass
+
+    def container_tool(cmd, **kw):
+        line, code, out = " ".join(map(str, cmd)), 0, ""
+        if "--version --machine" in line:
+            out = '{"frameworkVersion": "3.99.0", "engineContentHash": "%s"}' % ("5" * 40)
+        elif "engine.stamp" in line:
+            code, out = (1, "") if stamp is None else (0, stamp)
+        return subprocess.CompletedProcess(cmd, code, out, "")
+
+    class Artifacts:
+        raw_version = staticmethod(lambda target, rev, name: "e" * 40)
+        read_manifest = staticmethod(lambda target, tag: {"a": "b"})
+
+    monkeypatch.setattr(sdk, "load", lambda name: Artifacts)
+    monkeypatch.setattr(sdk, "which_tool", lambda want: "docker")
+    monkeypatch.setattr(sdk.subprocess, "Popen", lambda *a, **kw: Served())
+    monkeypatch.setattr(sdk.subprocess, "run", container_tool)
+    args = argparse.Namespace(emit=None, platform=platform, tool=None, rev="1" * 40, arch="amd64", work=str(tmp_path / "work"),
+                              tree=tmp_path, bind="127.0.0.1", storage_host="127.0.0.1", squash=False, smoke=False, push=False)
+    if refused:
+        with pytest.raises(SystemExit) as stop:
+            sdk.cmd_image(args)
+        assert refused in str(stop.value) + capsys.readouterr().err
+    else:
+        assert sdk.cmd_image(args) == 0
+        assert "tagged" in capsys.readouterr().out
+
+
 def test_the_mirror_loads_the_engineering_overlays_scanner() -> None:
     mirror = load_mirror()
     assert mirror.scan.classify(b"PK\x03\x04" + bytes(10), {"a.zip"}) == ("flag", "zip")

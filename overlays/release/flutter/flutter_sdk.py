@@ -808,6 +808,17 @@ def emit_containerfile(platform, out):
     print(f"wrote {out / ('Containerfile.' + platform)}")
 
 
+def image_engine(run, windows):
+    """The engine an image holds: the hash in its bin/cache/engine.stamp, '' without one. `run` is the command that starts
+    a container of it. `flutter --version` works its engine hash out of the engine's sources, so on a branch with a web
+    engine of its own it names the engine that one was made from."""
+    cat = (["Get-Content -Raw $env:FLUTTER_ROOT\\bin\\cache\\engine.stamp"] if windows
+           else ["bash", "-c", 'cat "$FLUTTER_ROOT/bin/cache/engine.stamp"'])
+    r = subprocess.run([*run, *cat], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    # The container's own start-up may print lines before it.
+    return (r.stdout.split() or [""])[-1] if r.returncode == 0 else ""
+
+
 def cmd_image(a):
     if a.emit:
         emit_containerfile(a.platform, a.emit)
@@ -884,10 +895,11 @@ def cmd_image(a):
                 die(f"flutter --version --machine in {tag}:\n{ver.stdout[-800:]}{ver.stderr[-800:]}")
             size = subprocess.run([tool, "image", "inspect", tag, "--format", "{{.Size}}"], capture_output=True, text=True).stdout.strip()
             results.append((arch, tag, info.get("frameworkVersion"), size, secs))
-            print(f"built {tag}: flutter {info.get('frameworkVersion')} engine {info.get('engineContentHash')} "
+            print(f"built {tag}: flutter {info.get('frameworkVersion')} engine sources {info.get('engineContentHash')} "
                   f"dart {info.get('dartSdkVersion')} size {size} bytes, build {secs:.0f}s", flush=True)
-            if info.get("engineContentHash") != engine:
-                die(f"the image reports engine {info.get('engineContentHash')}, not {engine}")
+            held = image_engine([tool, "run", "--rm", *plat, *smoke_env, tag], a.platform == "windows")
+            if held != engine:
+                die(f"the image holds engine {held or 'nothing'}, not {engine}")
             if a.smoke:
                 script = SMOKE_WIN if a.platform == "windows" else SMOKE_UNIX.format(build=b["build"])
                 t0 = time.time()

@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - private-sync: the `session-start` hook undoes a pull that conflicts, links from the local copy and still exits 0.
 - private-sync: `private-sync link` links a linked git worktree's `.agents` to the main checkout's, and makes no store branch for it unless a name is given.
 - private-sync: `private-sync link` and `sync` list the files the ignore rules leave out and the kept types an existing ignore file lacks.
+- release: `flutter-sdk image` reads the engine an image holds from `bin/cache/engine.stamp`, so it no longer refuses a good image of a Flutter branch with a web engine of its own.
 - release: `build.py deps check --ref` and the check that ends `deps refresh` read the commit with two git processes instead of one or two for each file.
 - release: `build.py deps` adds a missing deps checkout on a local deps branch, reuses a worktree that has it, finds `REPO-deps` beside the main checkout from a linked worktree, and fast-forwards a checkout on that branch.
 - release: `repo-guard commit` commits as the configured identity when `GIT_AUTHOR_*` or `GIT_COMMITTER_*` is set too.
