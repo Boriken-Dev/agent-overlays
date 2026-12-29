@@ -126,11 +126,8 @@ class Guard:
     def identity(self) -> tuple[str, str]:
         return self.config.identity()
 
-    def identity_args(self) -> list[str]:
-        name, email = self.identity
-        return ["-c", f"user.name={name}", "-c", f"user.email={email}"]
-
     def identity_env(self) -> dict[str, str]:
+        """The environment that makes git commit as the identity; variables win over any `user.name` setting."""
         name, email = self.identity
         return dict(os.environ, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
                     GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
@@ -201,8 +198,8 @@ def cmd_commit(args: argparse.Namespace) -> None:
     guard = Guard(args.C)
     guard.check_message(args.m)
     extra = ["-a"] if args.a else []
-    run(["git", "-C", guard.repo, *guard.identity_args(), "commit", *extra, "-m", args.m,
-         *(["--", *args.paths] if args.paths else [])])
+    run(["git", "-C", guard.repo, "commit", *extra, "-m", args.m, *(["--", *args.paths] if args.paths else [])],
+        env=guard.identity_env())
     print(git(guard.repo, "log", "--oneline", "-1"))
 
 

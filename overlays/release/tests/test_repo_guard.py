@@ -91,6 +91,18 @@ def test_commit_uses_the_identity(world, capsys):
     assert git(work, "log", "-1", "--format=%an <%ae>|%cn <%ce>") == f"{NAME} <{EMAIL}>|{NAME} <{EMAIL}>"
 
 
+def test_commit_uses_the_identity_over_the_author_variables(world, monkeypatch):
+    work, _ = world
+    for key in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        monkeypatch.setenv(key, "Someone Else")
+    for key in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.setenv(key, "else@example.test")
+    (work / "b.txt").write_text("b\n", encoding="utf-8")
+    git(work, "add", "b.txt")
+    assert main("commit", "-C", work, "-m", "feat: b") == 0
+    assert git(work, "log", "-1", "--format=%an <%ae>|%cn <%ce>") == f"{NAME} <{EMAIL}>|{NAME} <{EMAIL}>"
+
+
 @pytest.mark.parametrize("trailer", [
     "Claude-Session: https://claude.ai/code/session_01",
     "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>",
