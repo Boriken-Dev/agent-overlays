@@ -24,7 +24,7 @@ def _store_template(tmp_path_factory):
             patch.setenv(key, value)
         root = tmp_path_factory.mktemp("template") / "store"
         storekit.build(root)
-        yield root
+    return root
 
 
 @pytest.fixture
