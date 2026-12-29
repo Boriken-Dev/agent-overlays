@@ -41,6 +41,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -2253,6 +2254,412 @@ def deps_init(ctx: Ctx, args: argparse.Namespace) -> int:
     return 0
 
 
+# --- a part of a workspace, with only the crates it needs ---------------------------------------------
+
+# Everything `deps subset` adds to DIR besides the workspace's own files.
+SUBSET_DIR = ".subset"
+SUBSET_MARKER = f"{SUBSET_DIR}/files.json"
+SUBSET_BY = "tools/build.py deps subset"
+# The package of the side workspace, which depends on the chosen members by path.
+SUBSET_ROOT = "build-subset-root"
+
+
+def cargo_metadata(cwd: Path, *args: str, config: Path | None = None) -> dict:
+    command = ["cargo", "metadata", "--format-version", "1", "--offline", "--manifest-path", str(cwd / "Cargo.toml"), *args]
+    try:
+        done = subprocess.run(with_cargo_config(command, config) if config else command, cwd=cwd, capture_output=True)
+    except FileNotFoundError as error:
+        raise Problem("cargo is not installed") from error
+    if done.returncode != 0:
+        raise Problem(f"cargo metadata: {done.stderr.decode('utf-8', 'replace').strip()}")
+    return json.loads(done.stdout)
+
+
+def read_toml(path: Path) -> dict:
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise Problem(f"{path}: {error}") from error
+
+
+def subset_features(members: dict[str, dict], packages: list[str], features: list[str]) -> dict[str, list[str]]:
+    """Each chosen package's share of `--features`: `PACKAGE/FEATURE` its own, a bare name every package that has it."""
+    chosen: dict[str, list[str]] = {name: [] for name in packages}
+    for item in [part for text in features for part in re.split(r"[\s,]+", text) if part]:
+        owner, slash, feature = item.rpartition("/")
+        if slash and owner not in chosen:
+            raise Problem(f"--features {item}: {owner} is not one of the named packages")
+        owners = [name for name in ([owner] if slash else packages) if feature in members[name]["features"]]
+        if not owners:
+            raise Problem(f"--features {item}: no named package has the feature {feature}")
+        for name in owners:
+            if feature not in chosen[name]:
+                chosen[name].append(feature)
+    return chosen
+
+
+def subset_resolver(manifest: dict) -> str:
+    """The resolver the workspace of this root manifest builds with, written or implied by its edition."""
+    workspace = manifest.get("workspace", {})
+    package = manifest.get("package", {})
+    if "resolver" in workspace or "resolver" in package:
+        return workspace.get("resolver", package.get("resolver"))
+    edition = package.get("edition", "2015")
+    if isinstance(edition, dict):
+        edition = workspace.get("package", {}).get("edition", "2015")
+    return {"2021": "2", "2024": "3"}.get(edition, "1")
+
+
+def override_used(name: str, spec: Any, locked: list[dict]) -> bool:
+    """Whether a lock takes a package from this [patch] or [replace] entry."""
+    spec = spec if isinstance(spec, dict) else {}
+    package = spec.get("package") or name.rsplit("#", 1)[-1].split(":")[0]
+    plain = lambda url: url.removeprefix("git+").split("#")[0].split("?")[0].rstrip("/").removesuffix(".git")
+    for entry in locked:
+        source = entry.get("source")
+        if entry["name"] != package:
+            continue
+        if "path" in spec:
+            if source is None:
+                return True
+        elif "git" not in spec or (source and source.startswith("git+") and plain(source) == plain(spec["git"])):
+            return True
+    return False
+
+
+def subset_overrides(manifest: dict, workspace: Path, keep: Callable[[str, Any], bool], place: Callable[[Path], str]) -> dict:
+    """The [patch] and [replace] entries `keep` takes, each `path` rewritten by `place`."""
+
+    def entries(table: dict) -> dict:
+        found = {}
+        for name, spec in table.items():
+            if keep(name, spec):
+                moved = isinstance(spec, dict) and "path" in spec
+                found[name] = {**spec, "path": place((workspace / spec["path"]).resolve())} if moved else spec
+        return found
+
+    patch = {source: entries(table) for source, table in manifest.get("patch", {}).items()}
+    result = {"patch": {s: t for s, t in patch.items() if t}, "replace": entries(manifest.get("replace", {}))}
+    return {key: table for key, table in result.items() if table}
+
+
+def write_toml(path: Path, document: dict) -> None:
+    lines = [f"# Written by {SUBSET_BY}."]
+    toml_table(document, [], lines)
+    path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def is_link(path: str | Path) -> bool:
+    """A symbolic link or, on Windows, a junction or other reparse point."""
+    info = os.lstat(path)
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def subset_foreign(out: Path, ours: dict[str, str | None], below: str = "") -> Iterator[str]:
+    """The paths below `out` that are not the files `ours` records, as written. Cargo's target directories are cargo's."""
+    for entry in sorted(os.scandir(out / below), key=lambda e: e.name):
+        rel = below + entry.name
+        if is_link(entry.path):
+            yield rel
+        elif entry.is_dir():
+            if not (entry.name == "target" and os.path.isfile(os.path.join(entry.path, "CACHEDIR.TAG"))):
+                yield from subset_foreign(out, ours, rel + "/")
+        elif rel != SUBSET_MARKER:
+            # Cargo rewrites a lock file when it is run without --locked.
+            if rel not in ours or (ours[rel] and entry.name != "Cargo.lock" and sha256(Path(entry.path).read_bytes()) != ours[rel]):
+                yield rel
+
+
+def subset_previous(out: Path) -> dict[str, str | None]:
+    """The files an earlier run wrote in `out`; a Problem unless `out` is free or holds exactly those."""
+    if out.exists() and not out.is_dir():
+        raise Problem(f"{out} is not a directory")
+    if not out.is_dir() or not any(out.iterdir()):
+        return {}
+    try:
+        data = json.loads((out / SUBSET_MARKER).read_bytes())
+        files = dict(data["files"]) if data["by"] == SUBSET_BY else None
+    except (OSError, ValueError, KeyError, TypeError):
+        files = None
+    if files is None or any(out not in (out / rel).resolve().parents for rel in files):
+        raise Problem(f"{out} holds files this command did not write (no {SUBSET_MARKER} of its own); it was left alone")
+    foreign = list(subset_foreign(out, files))
+    if foreign:
+        raise Problem(
+            f"{out} holds files this command did not write, or that were changed since: {', '.join(foreign[:3])} "
+            f"({len(foreign)} in all); it was left alone"
+        )
+    return files
+
+
+def subset_publish(stage: Path, out: Path, previous: dict[str, str | None]) -> None:
+    """Replaces what an earlier run wrote in `out` by the files of `stage`, file by file."""
+    emptied: set[Path] = set()
+    for rel in previous:
+        (out / rel).unlink(missing_ok=True)
+        emptied.update(p for p in (out / rel).parents if out in p.parents)
+    for folder in sorted(emptied, key=lambda p: len(p.parts), reverse=True):
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
+    files = {p.relative_to(stage).as_posix(): p for p in sorted(stage.rglob("*")) if p.is_file()}
+    marker = out / SUBSET_MARKER
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    # Listed before they are written, without hashes, so a run that stops half way can be repeated.
+    marker.write_bytes(json.dumps({"by": SUBSET_BY, "files": dict.fromkeys(files)}).encode("utf-8"))
+    written = {}
+    for rel, path in files.items():
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(path, out / rel)
+        os.chmod(out / rel, os.stat(out / rel).st_mode | stat.S_IWUSR)
+        written[rel] = sha256(path.read_bytes())
+    marker.write_bytes(json.dumps({"by": SUBSET_BY, "files": written}, indent=1).encode("utf-8"))
+
+
+def subset_copy(root: Path, workspace: Path, listing: dict, packages: list[str], manifest: dict, into: Path) -> list[Path]:
+    """Copies the repository's tracked files below `into`, without the folders of members nothing chosen reaches.
+
+    Returns the folders of the members the side workspace lists: the chosen ones and those they depend on by path. A
+    member's folder that a kept source or manifest names is copied too.
+    """
+    by_dir = {Path(p["manifest_path"]).parent.resolve(): p for p in listing["packages"]}
+
+    def reach(seeds: list[Path]) -> set[Path]:
+        seen: set[Path] = set()
+        pending = list(seeds)
+        while pending:
+            folder = pending.pop()
+            if folder in seen:
+                continue
+            if folder != root and root not in folder.parents:
+                raise Problem(f"{folder} is outside the repository, and --dev copies only what the repository tracks")
+            seen.add(folder)
+            pending += [Path(d["path"]).resolve() for d in by_dir.get(folder, {}).get("dependencies", []) if d.get("path")]
+        return seen
+
+    members = reach([d for d, p in by_dir.items() if p["name"] in packages])
+    overrides = [*manifest.get("patch", {}).values(), manifest.get("replace", {})]
+    patched = [(workspace / s["path"]).resolve() for t in overrides for s in t.values() if isinstance(s, dict) and "path" in s]
+    kept = members | reach([p for p in patched if p == root or root in p.parents])
+    left_out = [d for d in by_dir if d not in (root, workspace) and not any(k == d or d in k.parents for k in kept)]
+    listed = run_git("ls-files", "-z", "--recurse-submodules", cwd=root, binary=True).split(b"\0")
+    tracked = [name.decode("utf-8", "surrogateescape") for name in listed if name]
+
+    def below(rel: str, folders: Any) -> bool:
+        return any(folder in (root / rel).parents for folder in folders)
+
+    named = [
+        (root / rel).read_bytes()
+        for rel in tracked
+        if (rel.endswith(".rs") or rel.endswith("Cargo.toml")) and below(rel, kept) and not below(rel, left_out) and (root / rel).is_file()
+    ]
+    for folder in list(left_out):
+        name = re.escape(folder.name.encode())
+        # The folder as part of a path: "../NAME", ".../NAME/..." or "NAME/...".
+        mention = re.compile(rb"/" + name + rb"""(?=[/"])|\"""" + name + rb"/")
+        if any(mention.search(body) for body in named):
+            left_out.remove(folder)
+    for rel in tracked:
+        source = root / rel
+        if below(rel, left_out):
+            continue
+        # A link to a folder is one entry to git; the copy holds its files, not a link.
+        for path in sorted(source.rglob("*")) if source.is_dir() else [source]:
+            if path.is_file():
+                target = into / path.relative_to(root)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(path, target)
+    return sorted(d for d in members if d in by_dir)
+
+
+def subset_workspace(
+    root: Path, packages: list[str], out: Path, *, features: list[str] | None = None, no_default_features: bool = False,
+    targets: list[str] | None = None, dev: bool = False, deps: Path | None = None, vendor: str | None = None,
+    cargo_lock: Path | None = None, config: Path | None = None,
+) -> dict:
+    """Writes to `out` what builds some members of a repository's workspace with no network (`deps subset`).
+
+    Takes the repository `root`; the member `packages`; `out`, a directory outside the repository that is empty or
+    was written by this function; `features` (`NAME` or `PACKAGE/NAME`) and `no_default_features`; `targets`, the
+    triples the build line names (none: the machine's own); `dev`, to take dev-dependencies too, which makes `out` a
+    copy of the tracked files instead of path references; `deps`, `vendor`, `cargo_lock` and `config`, as `--deps`,
+    `--vendor`, `--cargo-lock` and `--config`.
+
+    Returns a dict: `out`; `cwd`, the directory to build in; `command`, the cargo argument list to run there;
+    `config`, the cargo config that replaces every source; `packages`; `crates` and `git_sources`, how many the
+    mirror holds; `targets`; `dev`. Raises Problem (or Usage for an unknown vendor) and then `out` is as it was.
+    The repository's own files are only read.
+    """
+    ctx = Ctx(Path(root).resolve(), Path(config).resolve() if config else None)
+    root, out = ctx.root, Path(out).resolve()
+    chosen = chosen_vendors(ctx, argparse.Namespace(vendor=vendor), False)[0]
+    if chosen.item:
+        raise Problem(f"--vendor {chosen.folder} is the lock of the {chosen.item} crate, not of a workspace here")
+    lock_path = Path(cargo_lock).resolve() if cargo_lock else root / chosen.lock
+    workspace = (root / chosen.lock).parent.resolve()
+    deps_dir = find_deps(ctx, Path(deps) if deps else None).resolve()
+    for held in (root, main_checkout(root).resolve(), deps_dir):
+        if out == held or held in out.parents:
+            raise Problem(f"{out} is inside the repository ({held}); --out names a directory outside it")
+    previous = subset_previous(out)
+
+    listing = cargo_metadata(workspace, "--no-deps")
+    members = {p["name"]: p for p in listing["packages"]}
+    packages = list(dict.fromkeys(packages))
+    for name in packages:
+        if name not in members:
+            raise Problem(f"{name} is not a member of the workspace; its members are {', '.join(sorted(members))}")
+    wanted = subset_features(members, packages, features or [])
+    manifest = read_toml(workspace / "Cargo.toml")
+    resolver = subset_resolver(manifest)
+    whole = read_toml(lock_path).get("package", [])
+    full = read_lock(lock_path)
+    mirror = deps_dir / chosen.folder
+
+    def lacking() -> list[str]:
+        missing = [line for line in problems(full, read_dir(mirror, False), False, chosen.folder) if ": missing," in line]
+        return ["of the whole lock, the mirror lacks:", *missing] if missing else []
+
+    def present(name: str, spec: Any) -> bool:
+        """Before cargo has said what is reached: a git override the mirror cannot serve would stop it."""
+        if not override_used(name, spec, whole):
+            return False
+        if not (isinstance(spec, dict) and "git" in spec):
+            return True
+        return any(override_used(name, spec, [p]) and (mirror / f"{p['name']}-{p['version']}").is_dir() for p in whole)
+
+    with tempfile.TemporaryDirectory(prefix="build-subset-") as scratch:
+        stage = Path(scratch).resolve() / "out"
+        stage.mkdir()
+        own_configs: list[Path] = []
+        if dev:
+            listed = subset_copy(root, workspace, listing, packages, manifest, stage)
+            side = stage / workspace.relative_to(root)
+
+            def place(path: Path) -> str:
+                inside = path == root or root in path.parents
+                return Path(os.path.relpath(path, workspace)).as_posix() if inside else path.as_posix()
+
+            def document(keep: Callable[[str, Any], bool]) -> dict:
+                # A root package nothing reaches is not a member of the copy.
+                own = manifest if workspace in listed else {k: manifest[k] for k in ("cargo-features", "profile") if k in manifest}
+                table = {k: v for k, v in manifest.get("workspace", {}).items() if k != "default-members"}
+                table["members"] = [Path(os.path.relpath(d, workspace)).as_posix() for d in listed if d != workspace]
+                table["resolver"] = resolver
+                rest = {k: v for k, v in own.items() if k not in ("patch", "replace", "workspace")}
+                return {**rest, "workspace": table, **subset_overrides(manifest, workspace, keep, place)}
+
+        else:
+            side = stage
+            (stage / SUBSET_DIR).mkdir()
+            (stage / SUBSET_DIR / "root.rs").write_bytes(b"")
+            dependencies = {}
+            for name in packages:
+                entry: dict = {"path": Path(members[name]["manifest_path"]).parent.as_posix()}
+                if no_default_features:
+                    entry["default-features"] = False
+                if wanted[name]:
+                    entry["features"] = wanted[name]
+                dependencies[name] = entry
+            # The repository's own cargo settings and toolchain pin, which cargo would not find from `out`.
+            upward = [workspace, *(p for p in workspace.parents if p == root or root in p.parents)]
+            for folder in reversed(upward):
+                for name in (".cargo/config", ".cargo/config.toml"):
+                    found = folder / name
+                    if found.is_file() and not found.read_text(encoding="utf-8").startswith(CONFIG_MARK):
+                        own_configs.append(found)
+            for name in ("rust-toolchain", "rust-toolchain.toml"):
+                pin = next((folder / name for folder in upward if (folder / name).is_file()), None)
+                if pin:
+                    shutil.copy(pin, stage / name)
+
+            def document(keep: Callable[[str, Any], bool]) -> dict:
+                head = {k: manifest[k] for k in ("cargo-features", "profile") if k in manifest}
+                return {
+                    **head,
+                    "package": {"name": SUBSET_ROOT, "version": "0.0.0", "edition": "2021", "publish": False},
+                    "lib": {"path": f"{SUBSET_DIR}/root.rs"},
+                    "dependencies": dependencies,
+                    "workspace": {"resolver": resolver},
+                    **subset_overrides(manifest, workspace, keep, lambda path: path.as_posix()),
+                }
+
+        # cargo trims the lock itself, from the mirror alone, so no other version can come in.
+        resolving = Path(scratch) / "resolve.toml"
+        resolving.write_bytes(config_text(ctx, full, mirror).encode("utf-8"))
+        (side / "Cargo.lock").write_bytes(lock_path.read_bytes())
+
+        def trim(keep: Callable[[str, Any], bool]) -> list[dict]:
+            write_toml(side / "Cargo.toml", document(keep))
+            try:
+                cargo_metadata(side, config=resolving)
+            except Problem as error:
+                raise Problem("\n".join([f"the subset does not resolve from {mirror}:", str(error), *lacking()])) from error
+            return read_toml(side / "Cargo.lock").get("package", [])
+
+        locked = trim(present)
+        # An override nothing reached takes from would still make cargo load its source.
+        overrides = [*manifest.get("patch", {}).values(), manifest.get("replace", {})]
+        entries = [(name, spec) for table in overrides for name, spec in table.items()]
+        if any(present(name, spec) and not override_used(name, spec, locked) for name, spec in entries):
+            used = locked
+            locked = trim(lambda name, spec: override_used(name, spec, used))
+        identity = lambda p: (p["name"], p["version"], p.get("source"), p.get("checksum"))
+        known = {identity(p) for p in whole}
+        strays = [f"{p['name']} {p['version']}" for p in locked if p["name"] != SUBSET_ROOT and identity(p) not in known]
+        if strays:
+            raise Problem("\n".join([f"{lock_path.name} does not lock {', '.join(strays)} as the subset needs it", *lacking()]))
+
+        trimmed = read_lock(side / "Cargo.lock")
+        vendored_to = stage / SUBSET_DIR / "crates"
+        vendored_to.mkdir(parents=True, exist_ok=True)
+        for name in wanted_packages(trimmed):
+            if (mirror / name).is_dir():
+                shutil.copytree(mirror / name, vendored_to / name)
+        found = problems(trimmed, read_dir(vendored_to, True, Allow(ctx.cfg.deps.allow)), True, chosen.folder)
+        if found:
+            raise Problem("\n".join(found))
+        # A relative directory is read from the parent of the config's folder, so `out` can be moved.
+        (stage / SUBSET_DIR / "config.toml").write_bytes(config_text(ctx, trimmed, Path(SUBSET_DIR) / "crates").encode("utf-8"))
+        subset_publish(stage, out, previous)
+
+    cwd = out / workspace.relative_to(root) if dev else out
+    command = ["cargo", "build", "--locked", "--offline"]
+    asked = no_default_features or any(wanted.values())
+    # Cargo takes features for a package outside the workspace only through a member that depends on it.
+    for name in [SUBSET_ROOT] * (asked and not dev) + packages:
+        command += ["-p", name]
+    if no_default_features:
+        command.append("--no-default-features")
+    # One flag for each: PowerShell splits a comma list into arguments.
+    for name, enabled in wanted.items():
+        command += [word for feature in enabled for word in ("--features", f"{name}/{feature}")]
+    for target in targets or []:
+        command += ["--target", target]
+    ours = out / SUBSET_DIR / "config.toml"
+    # Ours is read last and wins. Forward slashes, so that any shell takes the line.
+    configs = [*(c.as_posix() for c in own_configs), Path(os.path.relpath(ours, cwd)).as_posix()]
+    command[1:1] = [word for c in configs for word in ("--config", c)]
+    return {
+        "out": str(out), "cwd": str(cwd), "command": command, "config": str(ours), "packages": packages,
+        "crates": len(trimmed.crates), "git_sources": len(trimmed.repos), "targets": list(targets or []), "dev": dev,
+    }
+
+
+def deps_subset(ctx: Ctx, args: argparse.Namespace) -> int:
+    info = subset_workspace(
+        ctx.root, args.packages, args.out, features=args.features, no_default_features=args.no_default_features,
+        targets=args.target, dev=args.dev, deps=args.deps, vendor=args.vendor, cargo_lock=args.cargo_lock, config=ctx.config,
+    )
+    print(f"ok: {info['out']}: {info['crates']} crates and {info['git_sources']} git repositories for {', '.join(info['packages'])}")
+    print("the mirror holds every crate of the trimmed Cargo.lock, so it serves every target")
+    if info["dev"]:
+        print(f"{info['out']} is a copy of the repository's tracked files: make it again after a source change")
+    line = subprocess.list2cmdline(info["command"]) if IS_WINDOWS else shlex.join(info["command"])
+    print(f"to build, in {info['cwd']}:")
+    print(f"  {line}")
+    return 0
+
+
 # --- scan: refuse what an archive scanner would -----------------------------------------------------------
 
 SCAN_LIST = 25
@@ -2402,6 +2809,14 @@ def add_deps(sub: argparse._SubParsersAction) -> None:
     use.add_argument("--json", action="store_true", help="print the result as JSON")
     use.add_argument("--full", action="store_true", help="re-hash every file first (default: package metadata only)")
     use.set_defaults(run=deps_use)
+    subset = commands.add_parser("subset", parents=[common, only], help="write, outside the repository, what builds some workspace members with no network")
+    subset.add_argument("packages", nargs="+", metavar="PKG", help="a workspace member")
+    subset.add_argument("--out", type=Path, required=True, metavar="DIR", help="where to write it: empty, or written by this command")
+    subset.add_argument("--features", action="append", default=[], metavar="FEATURES", help="as cargo takes them: NAME or PKG/NAME (repeatable)")
+    subset.add_argument("--no-default-features", action="store_true", help="without the named packages' default features")
+    subset.add_argument("--target", action="append", default=[], metavar="TRIPLE", help="a target the build line names (repeatable; default: this machine's)")
+    subset.add_argument("--dev", action="store_true", help="with dev-dependencies: DIR is then a copy of the tracked files, where `cargo test` runs")
+    subset.set_defaults(run=deps_subset)
     refresh = commands.add_parser("refresh", parents=[common, pub_cache], help="sync, commit on the deps branch, repin, then pin the commit on main")
     refresh.set_defaults(run=deps_refresh)
     where = commands.add_parser("path", parents=[common], help="print the deps checkout; when missing, reuse or add a worktree on the deps branch")

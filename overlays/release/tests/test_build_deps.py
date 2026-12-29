@@ -1961,3 +1961,248 @@ def test_a_clean_offline_build_reads_a_file_a_macro_includes_from_a_fresh_mirror
     command = build.with_cargo_config(["cargo", "run", "--locked", "--offline", "--quiet"], Path(info["config"]))
     done = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
+
+
+# --- deps subset: what builds some members of a workspace, with a real cargo and no network --------------------
+
+needs_cargo = pytest.mark.skipif(shutil.which("cargo") is None, reason="needs cargo")
+
+
+def put(root: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text, encoding="utf-8")
+
+
+def manifest(name: str, rest: str = "", version: str = 'version = "1.0.0"\nedition = "2021"') -> str:
+    return f'[package]\nname = "{name}"\n{version}\n{rest}'
+
+
+def named(name: str) -> str:
+    return f'pub fn name() -> &\'static str {{\n    "{name}"\n}}\n'
+
+
+def git_source(path: Path, files: dict[str, str]) -> str:
+    """A repository holding `files`: the `git = .., rev = ..` that names its commit."""
+    init_repo(path)
+    put(path, files)
+    return f'{{ git = "{path.as_uri()}", rev = "{commit_all(path)}" }}'
+
+
+ONE_MAIN = """const README: &str = include_str!("../../../README.md");
+
+fn main() {
+    #[cfg(feature = "extra")]
+    let extra = opt::name();
+    #[cfg(not(feature = "extra"))]
+    let extra = "none";
+    println!("{} {} {} {} {} {} {}", env!("CARGO_PKG_VERSION"), shared::name(), common::name(), dual::name(), patched::name(), local::name(), extra);
+    println!("loud={} {}", cfg!(feature = "loud"), README.trim());
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dev() {
+        assert_eq!(devonly::name(), "devonly");
+    }
+}
+"""
+
+# What the member `one` reaches with its default features, and what only `two`, a feature or the tests add.
+ONE_CRATES = {"builddep-1.0.0", "common-1.0.0", "dual-0.1.0", "helper-1.0.0", "patched-1.0.0", "unixonly-1.0.0"}
+
+
+@pytest.fixture
+def two_members(build, tmp_path, monkeypatch):
+    """A repository with two members, its lock made by cargo, and a deps checkout `deps sync` filled."""
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "cargo-home"))
+    monkeypatch.setenv("CARGO_BUILD_JOBS", "4")
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    registry, archives = tmp_path / "registry", {}
+    for crate in ["common-1.0.0", "dual-0.1.0", "dual-0.2.0", "onlytwo-1.0.0", "opt-1.0.0", "devonly-1.0.0", "builddep-1.0.0", "unixonly-1.0.0"]:
+        name, version = crate.rsplit("-", 1)
+        files = {"Cargo.toml": manifest(name, version=f'version = "{version}"\nedition = "2021"'), "src/lib.rs": named(crate)}
+        if name == "devonly":
+            files["src/lib.rs"] = named(name)
+        archives[crate] = crate_archive(crate, {p: t.encode() for p, t in files.items()})
+        put(registry / crate, {**files, ".cargo-checksum.json": json.dumps({"files": {}, "package": build.sha256(archives[crate])})})
+    patched = git_source(tmp_path / "patched-src", {
+        "Cargo.toml": '[workspace]\nmembers = ["patched", "helper"]\nresolver = "2"\n',
+        "patched/Cargo.toml": manifest("patched", '\n[dependencies]\nhelper = { path = "../helper" }\n'),
+        "patched/src/lib.rs": "pub fn name() -> &'static str {\n    helper::name()\n}\n",
+        "helper/Cargo.toml": manifest("helper"),
+        "helper/src/lib.rs": named("from-git"),
+    })
+    other = git_source(tmp_path / "other-src", {"Cargo.toml": manifest("otherpatched"), "src/lib.rs": named("other")})
+
+    root = init_repo(tmp_path / "app")
+    inherited = "version.workspace = true\nedition.workspace = true"
+    put(root, {
+        "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n\n'
+        '[workspace.package]\nversion = "0.3.0"\nedition = "2021"\n\n'
+        '[workspace.dependencies]\nshared = { path = "crates/shared" }\ncommon = "1"\n\n'
+        f'[patch.crates-io]\nlocal = {{ path = "patches/local" }}\npatched = {patched}\notherpatched = {other}\n\n'
+        "[profile.dev]\ndebug = false\n",
+        "README.md": "root readme\n",
+        "crates/one/Cargo.toml": manifest("one", '\n[features]\ndefault = ["loud"]\nloud = []\nextra = ["dep:opt"]\n\n'
+            '[dependencies]\nshared.workspace = true\ncommon.workspace = true\ndual = "0.1"\npatched = "1"\nlocal = "1"\n'
+            'opt = { version = "1", optional = true }\n\n[target.\'cfg(unix)\'.dependencies]\nunixonly = "1"\n\n'
+            '[dev-dependencies]\ndevonly = "1"\n\n[build-dependencies]\nbuilddep = "1"\n', inherited),
+        "crates/one/src/main.rs": ONE_MAIN,
+        "crates/one/build.rs": "fn main() {\n    assert!(!builddep::name().is_empty());\n}\n",
+        "crates/two/Cargo.toml": manifest("two", '\n[dependencies]\nshared.workspace = true\ndual = "0.2"\nonlytwo = "1"\notherpatched = "1"\n', inherited),
+        "crates/two/src/lib.rs": "pub fn two() {}\n",
+        "crates/shared/Cargo.toml": manifest("shared", version=inherited),
+        "crates/shared/src/lib.rs": named("shared"),
+        "patches/local/Cargo.toml": manifest("local"),
+        "patches/local/src/lib.rs": named("local"),
+    })
+    generate = tmp_path / "generate.toml"
+    generate.write_text(f'[source.crates-io]\nreplace-with = "made"\n\n[source.made]\ndirectory = "{registry.as_posix()}"\n', encoding="utf-8")
+    subprocess.run(["cargo", "--config", str(generate), "generate-lockfile"], cwd=root, check=True, capture_output=True)
+    ctx_for(build, root)
+    commit_all(root)
+    deps = tmp_path / "app-deps"
+    deps.mkdir()
+    monkeypatch.setattr(build, "fetch", lambda url: archives[url.rsplit("/", 1)[-1].removesuffix(".crate")])
+    assert build.main(["--root", str(root), "deps", "sync", "--deps", str(deps)]) == 0
+    return root, deps
+
+
+def mirrored(out: Path) -> set[str]:
+    return {p.name for p in (out / ".subset" / "crates").iterdir()}
+
+
+def cargo_in(info: dict, tmp_path: Path, *more: str, command: list[str] | None = None) -> str:
+    """Runs the line a subset gave, or its `command`, under a cargo home that holds nothing."""
+    env = {**os.environ, "CARGO_HOME": str(tmp_path / "empty-cargo-home")}
+    done = subprocess.run([*(command or info["command"]), *more], cwd=info["cwd"], env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def program(info: dict) -> str:
+    exe = Path(info["cwd"]) / "target" / "debug" / ("one.exe" if os.name == "nt" else "one")
+    return subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+
+
+def sources_of(root: Path) -> tuple[bytes, bytes]:
+    return (root / "Cargo.toml").read_bytes(), (root / "Cargo.lock").read_bytes()
+
+
+@needs_cargo
+def test_subset_builds_one_member_offline_without_what_only_the_other_needs(build, two_members, tmp_path):
+    root, deps = two_members
+    before = sources_of(root)
+    out = tmp_path / "out"
+    info = build.subset_workspace(root, ["one"], out, deps=deps)
+    assert mirrored(out) == ONE_CRATES and info["crates"] == 4 and info["git_sources"] == 1
+    side = tomllib.loads((out / "Cargo.toml").read_text())
+    assert set(side["patch"]["crates-io"]) == {"local", "patched"}, "the override only `two` takes is left out"
+    assert side["profile"]["dev"]["debug"] is False and side["workspace"]["resolver"] == "2"
+    assert info["cwd"] == str(out) and info["command"][-2:] == ["-p", "one"]
+    cargo_in(info, tmp_path)
+    assert program(info) == "0.3.0 shared common-1.0.0 dual-0.1.0 from-git local none\nloud=true root readme\n"
+    # Run again over its own folder, cargo's target directory in it.
+    assert build.subset_workspace(root, ["one"], out, deps=deps)["crates"] == 4 and (out / "target").is_dir()
+    assert sources_of(root) == before
+
+
+@needs_cargo
+def test_subset_takes_only_the_reached_version_of_a_crate_and_serves_a_mirror_without_the_rest(build, two_members, tmp_path):
+    root, deps = two_members
+    build.subset_workspace(root, ["two"], tmp_path / "two", deps=deps)
+    assert {n for n in mirrored(tmp_path / "two") if n.startswith("dual-")} == {"dual-0.2.0"}
+    assert "otherpatched-1.0.0" in mirrored(tmp_path / "two") and "patched-1.0.0" not in mirrored(tmp_path / "two")
+    # A mirror that holds nothing only `two` needs still serves `one`.
+    for name in ("dual-0.2.0", "onlytwo-1.0.0", "otherpatched-1.0.0"):
+        shutil.rmtree(deps / "crates" / name)
+    build.subset_workspace(root, ["one"], tmp_path / "one", deps=deps)
+    assert mirrored(tmp_path / "one") == ONE_CRATES
+
+
+@needs_cargo
+def test_subset_adds_what_a_feature_needs_only_with_the_feature(build, two_members, tmp_path, capsys):
+    root, deps = two_members
+    out = tmp_path / "out"
+    info = build.subset_workspace(root, ["one"], out, features=["extra"], deps=deps)
+    assert mirrored(out) == ONE_CRATES | {"opt-1.0.0"}
+    assert info["command"][info["command"].index("--features") + 1] == "one/extra"
+    cargo_in(info, tmp_path)
+    assert program(info).startswith("0.3.0 shared common-1.0.0 dual-0.1.0 from-git local opt-1.0.0\nloud=true")
+    capsys.readouterr()
+    line = ["--root", str(root), "deps", "subset", "one", "--out", str(out), "--deps", str(deps), "--no-default-features"]
+    assert build.main([*line, "--target", "x86_64-unknown-linux-gnu"]) == 0
+    printed = capsys.readouterr().out
+    assert "opt-1.0.0" not in mirrored(out) and "serves every target" in printed
+    assert "cargo --config .subset/config.toml build --locked --offline -p build-subset-root -p one --no-default-features --target x86_64-unknown-linux-gnu" in printed
+    info = build.subset_workspace(root, ["one"], out, no_default_features=True, deps=deps)
+    cargo_in(info, tmp_path)
+    assert "local none\nloud=false" in program(info)
+
+
+@needs_cargo
+def test_subset_with_dev_is_a_copy_where_the_tests_run(build, two_members, tmp_path):
+    root, deps = two_members
+    before = sources_of(root)
+    out = tmp_path / "out"
+    info = build.subset_workspace(root, ["one"], out, dev=True, deps=deps)
+    # The members of the copy are real ones, so cargo locks what every feature of theirs needs.
+    assert mirrored(out) == ONE_CRATES | {"devonly-1.0.0", "opt-1.0.0"}
+    assert (out / "crates" / "one" / "src" / "main.rs").is_file() and (out / "crates" / "shared").is_dir()
+    assert not (out / "crates" / "two").exists() and (out / "README.md").is_file()
+    assert tomllib.loads((out / "Cargo.toml").read_text())["workspace"]["members"] == ["crates/one", "crates/shared"]
+    test = ["test" if word == "build" else word for word in info["command"]]
+    assert "test result: ok. 1 passed" in cargo_in(info, tmp_path, command=test)
+    assert sources_of(root) == before
+
+
+@needs_cargo
+def test_subset_names_a_crate_the_mirror_lacks_or_holds_changed(build, two_members, tmp_path):
+    root, deps = two_members
+    before = sources_of(root)
+    (deps / "crates" / "common-1.0.0" / "src" / "lib.rs").write_text("changed", encoding="utf-8")
+    with pytest.raises(build.Problem, match=r"crates/common-1\.0\.0/src/lib\.rs: SHA-256"):
+        build.subset_workspace(root, ["one"], tmp_path / "out", deps=deps)
+    shutil.rmtree(deps / "crates" / "common-1.0.0")
+    with pytest.raises(build.Problem, match=r"crates/common-1\.0\.0: missing, Cargo\.lock names it"):
+        build.subset_workspace(root, ["one"], tmp_path / "out", deps=deps)
+    assert not (tmp_path / "out").exists() and sources_of(root) == before
+
+
+@needs_cargo
+def test_subset_refuses_a_folder_it_may_not_write_and_names_it_does_not_know(build, two_members, tmp_path):
+    root, deps = two_members
+    with pytest.raises(build.Problem, match="inside the repository"):
+        build.subset_workspace(root, ["one"], root / "out", deps=deps)
+    with pytest.raises(build.Problem, match="inside the repository"):
+        build.subset_workspace(root, ["one"], deps / "out", deps=deps)
+    assert not (root / "out").exists() and not (deps / "out").exists()
+    with pytest.raises(build.Problem, match="three is not a member"):
+        build.subset_workspace(root, ["three"], tmp_path / "out", deps=deps)
+    with pytest.raises(build.Problem, match="no named package has the feature nope"):
+        build.subset_workspace(root, ["one"], tmp_path / "out", features=["nope"], deps=deps)
+
+    taken = tmp_path / "taken"
+    put(taken, {"mine.txt": "keep\n"})
+    with pytest.raises(build.Problem, match="did not write"):
+        build.subset_workspace(root, ["one"], taken, deps=deps)
+    assert [p.name for p in taken.iterdir()] == ["mine.txt"]
+
+    out = tmp_path / "out"
+    build.subset_workspace(root, ["one"], out, deps=deps)
+    put(out, {"mine.txt": "keep\n"})
+    with pytest.raises(build.Problem, match=r"mine\.txt \(1 in all\)"):
+        build.subset_workspace(root, ["one"], out, deps=deps)
+    (out / "mine.txt").unlink()
+    put(out, {"Cargo.toml": "# edited\n"})
+    with pytest.raises(build.Problem, match=r"changed since: Cargo\.toml"):
+        build.subset_workspace(root, ["one"], out, deps=deps)
+    assert (out / "Cargo.toml").read_text() == "# edited\n"
+
+    # A marker is not a licence to delete elsewhere.
+    put(out, {".subset/files.json": json.dumps({"by": "tools/build.py deps subset", "files": {"../taken/mine.txt": None}})})
+    with pytest.raises(build.Problem, match="did not write"):
+        build.subset_workspace(root, ["one"], out, deps=deps)
+    assert (taken / "mine.txt").is_file()
