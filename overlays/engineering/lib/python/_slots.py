@@ -65,14 +65,18 @@ FRONT_OFFSET_NS = 10 ** 18
 TICKET_REMOVE_SECONDS = 2.0
 #: What a heavy build needs before it may start: {name of the file in <dir>: (environment variable, default)}.
 #: The variable wins over the file. `max_load` is in load units, one per busy core; its default is the core count,
-#: and 9 tenths of it on Windows, where the measure is a short sample that cannot exceed the count.
+#: and 9 tenths of it on Windows, where the measure is a short sample that cannot exceed the count. The default of
+#: `commit_floor_gb` is `COMMIT_FLOOR_GROWS_GB` where Windows sizes the page file, else `floor_gb`.
 SETTINGS: dict[str, tuple[str, float | None]] = {
     "per_build_gb": ("BUILD_SLOT_PER_BUILD_GB", 6.0),
     "floor_gb": ("BUILD_SLOT_FLOOR_GB", 8.0),
+    "commit_floor_gb": ("BUILD_SLOT_COMMIT_FLOOR_GB", None),
     "disk_floor_gb": ("BUILD_SLOT_DISK_FLOOR_GB", 20.0),
     "max_load": ("BUILD_SLOT_MAX_LOAD", None),
     "max_load_wait_s": ("BUILD_SLOT_MAX_LOAD_WAIT_S", 300.0),
 }
+#: The commit limit is soft where Windows sizes the page file: it grows the file as the limit comes near.
+COMMIT_FLOOR_GROWS_GB = 4.0
 GIB = 1024 ** 3
 
 
@@ -96,10 +100,12 @@ class Resources:
     load: float | None
     cores: int
     disk_free_gb: float | None
+    commit_gb: float | None = None  #: what Windows can still promise to processes; None elsewhere
+    commit_grows: bool = False  #: whether Windows sizes the page file, and with it the commit limit
 
 
-def _memory_gb() -> float | None:
-    """Memory a new process can have without swapping."""
+def _memory_gb() -> tuple[float | None, float | None]:
+    """Memory a new process can have without swapping, and the commit left (Windows only)."""
     try:
         if os.name == "nt":
             class Status(ctypes.Structure):
@@ -109,19 +115,31 @@ def _memory_gb() -> float | None:
 
             status = Status(length=ctypes.sizeof(Status))
             if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-                return None
+                return None, None
             # The commit left (avail_page) runs out before physical memory does when builds reserve more than
             # they touch, and a build that cannot commit fails outright.
-            return min(status.available, status.avail_page) / GIB
+            return status.available / GIB, status.avail_page / GIB
         if sys.platform == "darwin":
             text = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=30).stdout
             page = int(re.search(r"page size of (\d+) bytes", text).group(1))
             free = sum(int(n) for n in re.findall(r"^Pages (?:free|inactive|speculative):\s+(\d+)", text, re.M))
-            return free * page / GIB
+            return free * page / GIB, None
         text = Path("/proc/meminfo").read_text(encoding="ascii", errors="replace")
-        return int(re.search(r"^MemAvailable:\s+(\d+) kB", text, re.M).group(1)) * 1024 / GIB
+        return int(re.search(r"^MemAvailable:\s+(\d+) kB", text, re.M).group(1)) * 1024 / GIB, None
     except (OSError, AttributeError, ValueError, subprocess.TimeoutExpired):
-        return None
+        return None, None
+
+
+def _page_file_grows() -> bool:
+    """Whether Windows sizes a page file itself: on a drive it chose (`?:`), or on one with the sizes 0 0."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management") as key:
+            files = winreg.QueryValueEx(key, "PagingFiles")[0]
+    except (ImportError, OSError):
+        return False
+    return any(entry.startswith("?:") or entry.split()[-2:] == ["0", "0"] for entry in files)
 
 
 def _load(cores: int, sample: float = 0.5) -> float | None:
@@ -159,7 +177,9 @@ def _disk_free_gb(path: Path) -> float | None:
 
 def measure(disk: Path) -> Resources:
     cores = os.cpu_count() or 1
-    return Resources(memory_gb=_memory_gb(), load=_load(cores), cores=cores, disk_free_gb=_disk_free_gb(disk))
+    memory, commit = _memory_gb()
+    return Resources(memory_gb=memory, load=_load(cores), cores=cores, disk_free_gb=_disk_free_gb(disk),
+                     commit_gb=commit, commit_grows=commit is not None and _page_file_grows())
 
 
 @dataclass
@@ -490,6 +510,13 @@ class Slot:
         most = self.setting("max_load")
         return now.cores * (0.9 if os.name == "nt" else 1.0) if most is None else most
 
+    def _commit_floor(self, now: Resources) -> float:
+        floor = self.setting("commit_floor_gb")
+        if floor is not None:
+            return floor
+        memory = self.setting("floor_gb")
+        return min(COMMIT_FLOOR_GROWS_GB, memory) if now.commit_grows else memory
+
     def _resource_shortages(self, now: Resources, alone: bool, disk: Path, waited: float) -> list[tuple[str, str]]:
         """The shortages of `shortages` that are the machine's. `alone`: no other heavy build runs, and then memory
         and CPU hold nothing back: waiting would not free them, and a small machine (a CI runner) would wait
@@ -499,6 +526,11 @@ class Slot:
         if not alone and now.memory_gb is not None and now.memory_gb < build + floor:
             short.append(("memory", "memory short by %.1f GB (%.1f GB available, %g GB needed: %g for the build and "
                           "%g left free)" % (build + floor - now.memory_gb, now.memory_gb, build + floor, build, floor)))
+        spare = self._commit_floor(now)
+        if not alone and now.commit_gb is not None and now.commit_gb < build + spare:
+            short.append(("commit", "Windows' commit left short by %.1f GB (%.1f GB left, %g GB needed: %g for the "
+                          "build and %g left over)" % (build + spare - now.commit_gb, now.commit_gb, build + spare,
+                                                       build, spare)))
         most = self._most_load(now)
         patience = self.setting("max_load_wait_s")
         if not alone and now.load is not None and now.load >= most and (patience is None or waited < patience):
@@ -548,6 +580,8 @@ class Slot:
             "waiting": self.waiting(time.time() if now is None else now),
             "measures": {"memory_gb": measured.memory_gb,
                          "memory_needed_gb": self.setting("per_build_gb") + self.setting("floor_gb"),
+                         "commit_gb": measured.commit_gb,
+                         "commit_needed_gb": self.setting("per_build_gb") + self._commit_floor(measured),
                          "load": measured.load, "load_limit": self._most_load(measured), "cores": measured.cores,
                          "disk": str(disk), "disk_free_gb": measured.disk_free_gb,
                          "disk_floor_gb": self.setting("disk_floor_gb")},

@@ -375,13 +375,15 @@ def test_the_status_text_names_each_build_and_waiter():
                     "folder": "/home/u/p", "command": "flutter_tester x", "idle": True}],
         "waiting": [{"pid": 41, "since": "2023-11-14T22:15:00Z", "seconds": 190.0, "front": False,
                      "folder": None, "command": ""}],
-        "measures": {"memory_gb": 30.0, "memory_needed_gb": 14.0, "load": None, "load_limit": 12.0, "cores": 12,
+        "measures": {"memory_gb": 30.0, "memory_needed_gb": 14.0, "commit_gb": 12.5, "commit_needed_gb": 10.0,
+                     "load": None, "load_limit": 12.0, "cores": 12,
                      "disk": "/x", "disk_free_gb": 100.0, "disk_floor_gb": 20.0},
         "short": []})
     assert "heavy builds: 0 counted, ceiling 8, 1 idle" in text
     assert "wsl Box flutter_tester  pid 7  7d 3h  /home/u/p  idle, not counted" in text
     assert "1. pid 41  since 2023-11-14T22:15:00Z (3m 10s)" in text
     assert "a new build is short of nothing" in text and "CPU load not measured" in text
+    assert "commit 12.5 GB left (Windows), 10 GB needed" in text
 
 
 # --- the limit ---------------------------------------------------------------------------------------------------
@@ -679,8 +681,9 @@ def test_a_process_that_may_not_be_opened_is_alive(monkeypatch):
 # --- admission by load and resources -----------------------------------------------------------------------------
 
 
-def resources(memory=64.0, load=1.0, cores=12, disk=500.0):
-    return _slots.Resources(memory_gb=memory, load=load, cores=cores, disk_free_gb=disk)
+def resources(memory=64.0, load=1.0, cores=12, disk=500.0, commit=None, grows=False):
+    return _slots.Resources(memory_gb=memory, load=load, cores=cores, disk_free_gb=disk, commit_gb=commit,
+                            commit_grows=grows)
 
 
 @pytest.fixture
@@ -781,13 +784,52 @@ def test_the_disk_floor_holds_even_with_no_other_build(slot_dir, real_floors):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="GlobalMemoryStatusEx")
-def test_windows_memory_is_the_smaller_of_physical_and_commit_left(monkeypatch):
+def test_windows_memory_and_the_commit_left_are_two_measures(monkeypatch):
     def fake(pointer):
         status = pointer._obj
         status.available, status.avail_page = 20 * _slots.GIB, 3 * _slots.GIB
         return 1
     monkeypatch.setattr(_slots.ctypes.windll.kernel32, "GlobalMemoryStatusEx", fake)
-    assert _slots._memory_gb() == 3.0
+    assert _slots._memory_gb() == (20.0, 3.0)
+
+
+@pytest.mark.parametrize("memory, commit, grows, short", [
+    (16.7, 12.8, True, []),
+    (16.7, 12.8, False, ["commit"]),
+    (16.7, 9.5, True, ["commit"]),
+    (12.0, 30.0, True, ["memory"]),
+    (12.0, 9.5, True, ["memory", "commit"]),
+    (16.7, None, False, []),
+])
+def test_the_commit_left_has_a_floor_of_its_own(slot_dir, real_floors, memory, commit, grows, short):
+    slot, _ = gated_slot(slot_dir, [resources(memory=memory, commit=commit, grows=grows)], builds=["cargo"])
+    assert [kind for kind, _ in slot.shortages(["cargo"], None, slot_dir)] == short
+    assert slot.shortages([], None, slot_dir) == []  # with no other build neither holds
+
+
+def test_the_commit_floor_can_be_set_and_never_passes_a_lowered_memory_floor(slot_dir, real_floors, monkeypatch):
+    slot, _ = gated_slot(slot_dir, [resources(commit=12.8, grows=True)], builds=["cargo"])
+    monkeypatch.setenv("BUILD_SLOT_COMMIT_FLOOR_GB", "7")
+    (_, text), = slot.shortages(["cargo"], None, slot_dir)
+    assert "commit left short by 0.2 GB (12.8 GB left, 13 GB needed" in text
+    monkeypatch.delenv("BUILD_SLOT_COMMIT_FLOOR_GB")
+    monkeypatch.setenv("BUILD_SLOT_FLOOR_GB", "1")
+    slot, _ = gated_slot(slot_dir, [resources(commit=7.5, grows=True)], builds=["cargo"])
+    assert slot.shortages(["cargo"], None, slot_dir) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the registry")
+@pytest.mark.parametrize("files, grows", [
+    (["?:\\pagefile.sys"], True),
+    (["C:\\pagefile.sys 0 0"], True),
+    (["C:\\pagefile.sys 4096 8192"], False),
+    (["C:\\pagefile.sys 4096 8192", "D:\\pagefile.sys 0 0"], True),
+    ([], False),
+])
+def test_whether_windows_sizes_the_page_file(monkeypatch, files, grows):
+    import winreg
+    monkeypatch.setattr(winreg, "QueryValueEx", lambda key, name: (files, winreg.REG_MULTI_SZ))
+    assert _slots._page_file_grows() is grows
 
 
 def test_a_busy_cpu_delays_a_start_only_so_long(slot_dir, real_floors, monkeypatch):

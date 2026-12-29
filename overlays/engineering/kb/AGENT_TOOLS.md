@@ -98,14 +98,16 @@ exec = ["wsl.exe", "-d", "MyDistro", "-u", "builder", "--"]   # instead of the d
 Runs a heavy build (a running cargo, rustc, Flutter test, Dart build or test) only while this machine has room for it.
 With no command it only waits for room.
 
-- Room is: available memory of at least a reserve for the build plus a floor left free (6 + 8 GB), a CPU load below the
-  core count (Windows: a half-second sample below 9 tenths of the cores), 20 GB free on the disk the build writes to
+- Room is: available memory of at least a reserve for the build plus a floor left free (6 + 8 GB), on
+  Windows as much commit left (6 + 4 GB where Windows sizes the page file), a CPU load below the core count
+  (Windows: a half-second sample below 9 tenths of the cores), 20 GB free on the disk the build writes to
   (`$CARGO_TARGET_DIR`, else the current directory), and fewer heavy builds than the ceiling.
 - A heavy build that has run for over ten minutes and whose process tree used practically no CPU (at most 2 % of one
   core) between two samples five seconds or more apart is idle and not counted: a test process its run left behind,
   say. A shorter wait for the network or a lock still counts. On Windows, on Linux and inside WSL; macOS counts all.
 - Each number is a variable or a file in `<dir>`, the variable winning: `BUILD_SLOT_PER_BUILD_GB` / `per_build_gb`,
-  `BUILD_SLOT_FLOOR_GB` / `floor_gb`, `BUILD_SLOT_DISK_FLOOR_GB` / `disk_floor_gb`, `BUILD_SLOT_MAX_LOAD` / `max_load`.
+  `BUILD_SLOT_FLOOR_GB` / `floor_gb`, `BUILD_SLOT_COMMIT_FLOOR_GB` / `commit_floor_gb`, `BUILD_SLOT_DISK_FLOOR_GB` /
+  `disk_floor_gb`, `BUILD_SLOT_MAX_LOAD` / `max_load`.
 - The ceiling is `--limit`, else the one integer in `<dir>/limit` (read on every check, so editing it reaches callers
   already waiting), else `[build_slot] limit`, else 8.
 - Callers are admitted first come, first served: each holds a ticket in `<dir>/queue` while it waits, and only the

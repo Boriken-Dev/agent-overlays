@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- engineering: `build-slot` judges Windows' commit left apart from free memory, with a floor of its own (`commit_floor_gb`: 4 GB where Windows sizes the page file, else the memory floor), and `--status` shows both.
 - engineering: `build-slot` ends at once on a command that is not found, without queueing.
 - engineering: `build-slot` does not count a process over ten minutes old that uses no CPU (Windows, Linux and WSL).
 - engineering: `gate` makes its log folder again when it has been removed, and says which folder it uses.

@@ -20,8 +20,9 @@ Callers that wait are admitted in the order they came (a ticket each in `<dir>/q
 checked against these, so its own lower `--limit` or fuller disk holds back those behind it too.
 
 Each number is an environment variable or a file holding it in `<dir>`, the variable winning:
-`BUILD_SLOT_PER_BUILD_GB` / `per_build_gb`, `BUILD_SLOT_FLOOR_GB` / `floor_gb`, `BUILD_SLOT_DISK_FLOOR_GB` /
-`disk_floor_gb`, `BUILD_SLOT_MAX_LOAD` / `max_load` (busy cores). The ceiling is `--limit`, else the one integer
+`BUILD_SLOT_PER_BUILD_GB` / `per_build_gb`, `BUILD_SLOT_FLOOR_GB` / `floor_gb`,
+`BUILD_SLOT_COMMIT_FLOOR_GB` / `commit_floor_gb`, `BUILD_SLOT_DISK_FLOOR_GB` / `disk_floor_gb`,
+`BUILD_SLOT_MAX_LOAD` / `max_load` (busy cores). The ceiling is `--limit`, else the one integer
 in `<dir>/limit`, else `[build_slot] limit`, else 8. Files are read on every check, so a change reaches callers
 already waiting. `<dir>` is `$LOCALAPPDATA/build_slot` (else `~/build_slot`), or `[build_slot] dir`. While it
 waits it says which measure is short and by how much.
@@ -109,6 +110,8 @@ def describe(found: dict) -> str:
         return "not measured" if value is None else f"{value:.1f}{unit}"
 
     lines.append(f"memory {number(m['memory_gb'], ' GB')} available, {m['memory_needed_gb']:g} GB needed")
+    if m["commit_gb"] is not None:
+        lines.append(f"commit {number(m['commit_gb'], ' GB')} left (Windows), {m['commit_needed_gb']:g} GB needed")
     lines.append(f"CPU load {number(m['load'], '')}, limit {m['load_limit']:.1f} ({m['cores']} cores)")
     lines.append(f"disk {number(m['disk_free_gb'], ' GB')} free, {m['disk_floor_gb']:g} GB floor ({m['disk']})")
     return "\n".join(lines)
