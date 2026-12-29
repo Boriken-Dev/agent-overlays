@@ -178,6 +178,10 @@ A section the configuration leaves out is off.
   leaves the commit unchecked. `precache-check --platform web,windows,linux,macos` also requires each platform's files under
   `bin/cache`: `flutter_web_sdk`, `artifacts/engine/windows-ARCH`, `artifacts/engine/linux-ARCH` and
   `artifacts/engine/darwin-x64` (`ARCH` is `x64` or `arm64`, this machine's), one line for each that is missing.
+  With `web`, a Flutter that names its own web SDK (`bin/internal/flutter_web_sdk.version`) also needs
+  `bin/cache/flutter_web_sdk.stamp` to say the same, or the folder holds an older web SDK: the check fails naming both
+  values, and `flutter precache --web` in that checkout downloads the named one. A Flutter without the file is checked by
+  the folder alone. `sdk install` looks at the folder only.
 - `[flutter.fonts]` (off while `host` is empty) is the Flutter web engine's fallback fonts: they are the `[deps.cdn]` index
   entries of `host` whose path starts with `prefix` (default `/s/`), the font's own path being the rest, so `deps sync`
   mirrors them like any CDN file. `flutter fonts-check [--flutter-root DIR]` fails unless the set of paths the engine's

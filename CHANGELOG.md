@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- release: `build.py flutter precache-check --platform web` also fails when a Flutter that names its web SDK (`bin/internal/flutter_web_sdk.version`) has another one, or no stamp, in `bin/cache/flutter_web_sdk.stamp`.
 - engineering: **Breaking:** closing a plan (`plans status NAME done`) or a record (`records mv` to done, processed and the like) needs evidence: `--commit SHA` on origin's default branch, `--owner "<quote>" --date`, or `--moved-to`. Open progress boxes and `--force` need `--owner`; a record that names a platform, device, live service or CI needs `--verified`; `records add` and `set` no longer set a closing status.
 
 ### Fixed

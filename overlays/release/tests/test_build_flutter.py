@@ -755,6 +755,59 @@ def test_a_platform_the_checkout_lacks_is_named_one_line_each(build, flutter_roo
     assert "unknown platform plan9" in capsys.readouterr().err
 
 
+# --- the web SDK a Flutter names ----------------------------------------------------------------------------------------
+
+WEB_SDK = "https://releases.test/web-sdk-2/flutter-web-sdk.zip"
+
+
+def web_check(build, root, sdk, platforms: str = "web") -> int:
+    return build.main(["--root", str(root), "flutter", "precache-check", "--flutter-root", str(sdk), "--platform", platforms])
+
+
+@pytest.fixture
+def web_sdk(flutter_root):
+    """A precached web SDK of a Flutter that names its own, the version file with a CRLF as a Windows checkout may have."""
+    root, sdk = flutter_root
+    (sdk / "bin" / "cache" / "flutter_web_sdk").mkdir()
+    (sdk / "bin" / "internal").mkdir()
+    (sdk / "bin" / "internal" / "flutter_web_sdk.version").write_bytes(WEB_SDK.encode() + b"\r\n")
+    (sdk / "bin" / "cache" / "flutter_web_sdk.stamp").write_text(WEB_SDK, encoding="utf-8")
+    return root, sdk
+
+
+def test_the_web_sdk_stamp_must_be_the_version_the_checkout_names(build, web_sdk, capsys):
+    root, sdk = web_sdk
+    assert web_check(build, root, sdk) == 0
+    stamp = sdk / "bin" / "cache" / "flutter_web_sdk.stamp"
+    older = WEB_SDK.replace("web-sdk-2", "web-sdk-1")
+    stamp.write_text(older, encoding="utf-8")
+    capsys.readouterr()
+    assert web_check(build, root, sdk) == 1
+    err = capsys.readouterr().err
+    assert f"flutter_web_sdk.stamp says {older}, bin/internal/flutter_web_sdk.version says {WEB_SDK}; run `flutter precache --web`" in err
+    stamp.unlink()
+    assert web_check(build, root, sdk) == 1
+    err = capsys.readouterr().err
+    assert f"flutter_web_sdk.stamp is missing, bin/internal/flutter_web_sdk.version says {WEB_SDK}; run `flutter precache --web`" in err
+
+
+def test_the_web_sdk_stamp_is_read_only_when_web_is_asked_for(build, web_sdk):
+    root, sdk = web_sdk
+    (sdk / "bin" / "cache" / "flutter_web_sdk.stamp").unlink()
+    (sdk / "bin" / "cache" / "artifacts" / "engine" / "darwin-x64").mkdir(parents=True)
+    assert web_check(build, root, sdk, "macos") == 0
+    assert build.main(["--root", str(root), "flutter", "precache-check", "--flutter-root", str(sdk)]) == 0
+
+
+@pytest.mark.parametrize("stamp", [None, "c" * 40])
+def test_a_flutter_that_names_no_web_sdk_is_checked_by_the_folder_alone(build, web_sdk, stamp):
+    root, sdk = web_sdk
+    (sdk / "bin" / "internal" / "flutter_web_sdk.version").unlink()
+    file = sdk / "bin" / "cache" / "flutter_web_sdk.stamp"
+    file.unlink() if stamp is None else file.write_text(stamp, encoding="utf-8")
+    assert web_check(build, root, sdk) == 0
+
+
 # --- the tool's snapshot and stamp -------------------------------------------------------------------------------------
 
 

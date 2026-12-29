@@ -3972,6 +3972,24 @@ def flutter_tool_stale(root: Path, tool_args: str = "") -> str | None:
     return None
 
 
+def web_sdk_stale(root: Path) -> str | None:
+    """Why bin/cache holds another web SDK than the checkout names, or None.
+
+    A Flutter that patches the web engine names its web SDK in bin/internal/flutter_web_sdk.version, and `flutter
+    precache` copies that into flutter_web_sdk.stamp. A Flutter without the file takes the engine's: nothing to compare.
+    """
+    named = root / "bin" / "internal" / "flutter_web_sdk.version"
+    if not named.is_file():
+        return None
+    wanted = named.read_text(encoding="utf-8").strip()
+    stamp = root / "bin" / "cache" / "flutter_web_sdk.stamp"
+    got = stamp.read_text(encoding="utf-8").strip() if stamp.is_file() else None
+    if got == wanted:
+        return None
+    held = "is missing" if got is None else f"says {got}"
+    return f"bin/cache/flutter_web_sdk.stamp {held}, bin/internal/flutter_web_sdk.version says {wanted}"
+
+
 def flutter_precache_check(ctx: Ctx, args: argparse.Namespace) -> int:
     """What Flutter reports about itself, against what the lock expects of that commit."""
     cfg = ctx.cfg.flutter
@@ -4021,6 +4039,8 @@ def flutter_precache_check(ctx: Ctx, args: argparse.Namespace) -> int:
     for name, where in precache_missing(root, platforms, host_platform().split("-", 1)[1]).items():
         if name != "engine.stamp":
             found.append(f"flutter has no {name} files: {where} is missing; run flutter precache --{name}")
+    if "web" in platforms and (why := web_sdk_stale(root)):
+        found.append(f"flutter's web SDK is not the one this Flutter names: {why}; run `flutter precache --web` there, which downloads that one")
     if found:
         raise Problem("\n".join(found))
     print(f"ok: Flutter {want(cfg.version_item)}, engine {want(cfg.engine_item)[:12]}, Dart {want(cfg.dart_item)}")
