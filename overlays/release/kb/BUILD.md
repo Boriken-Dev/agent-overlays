@@ -89,6 +89,23 @@ commit and the SHA-256 of `Cargo.lock`, and the checks read it.
 - `deps use` writes a cargo home outside the repository that replaces every source by the checkout's `crates/`;
   `--repo-config` also writes `.cargo/config.toml`, `--json` prints the result for a script (one vendor: the first, or
   `--vendor`).
+- `deps subset PKG... --out DIR` writes what builds some workspace members with no network, and nothing only the others
+  need, so a site whose mirror is limited can build one of them; it prints the `cargo --config .subset/config.toml ...
+  build --locked --offline -p PKG` line to run there. `--features` (`NAME` or `PKG/NAME`), `--no-default-features` and
+  `--target` are as cargo's. `DIR/Cargo.toml` is a side workspace that depends on the members by path, so they keep
+  inheriting from their real workspace (cargo refuses to list them as members of another), with the `[patch]` entries
+  they take, the profiles and the resolver; cargo trims `Cargo.lock` from the deps checkout, which is checked against the
+  trimmed lock alone, and `DIR/.subset/crates` holds its crates. Every crate of that lock is there, whatever the target:
+  `--locked --offline` needs the manifest of each, even one only another system compiles. `DIR` is outside the
+  repository, and empty or written by this command; it is left alone when it holds another file or a changed one (cargo's
+  `target` and lock files excepted). Cargo warns that a member without a library is an `invalid dependency`; its binaries
+  are built all the same.
+  - `--dev` adds dev-dependencies. Cargo tests a package only as a workspace member, so `DIR` is then a copy of the
+    tracked files (their working-tree content) whose root manifest lists the chosen members and those they reach by path,
+    without the folders of the other members that no kept source or manifest names. Make it again after a source change.
+    Real members are locked with every feature and dev-dependency of theirs, so the mirror holds those too.
+  - A script imports `build.py` and calls `subset_workspace(root, packages, out, ...)`; its docstring says what it takes
+    and returns.
 - The checkout is found by `--deps`, then the variables `[deps] checkout_env` lists in order (the first that is set; for a
   repository whose scripts, build scripts and gates already read another name), `$BUILD_DEPS`, `[deps] checkout`, else the
   worktree `REPO-deps` beside the main checkout (also from a linked worktree). When that folder is missing, `deps path` takes

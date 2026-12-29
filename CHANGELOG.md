@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- release: `build.py deps subset PKG... --out DIR` writes what builds some members of a Cargo workspace with no network, with only the crates they need from the deps branch, and prints the cargo line to run there (`--features`, `--no-default-features`, `--target`, and `--dev` for a folder where their tests run).
+
 ### Changed
 
 - engineering: **Breaking:** closing a plan (`plans status NAME done`) or a record (`records mv` to done, processed and the like) needs evidence: `--commit SHA` on origin's default branch, `--owner "<quote>" --date`, or `--moved-to`. Open progress boxes and `--force` need `--owner`; a record that names a platform, device, live service or CI needs `--verified`; `records add` and `set` no longer set a closing status.
