@@ -303,6 +303,34 @@ def test_ssh_allowed(command):
 
 # Agent calls
 
+# find from the root in Git Bash
+
+@pytest.fixture
+def git_bash(monkeypatch):
+    monkeypatch.setattr(guard, "GIT_BASH", True)
+
+
+@params(["find / -name x", "find / -path '*kit*/secret.rs' -not -path '/proc/*'", "timeout 60 find // -name x | head",
+         "find -L /proc -name x", "find /proc/registry/HKEY_CURRENT_USER -name x", "find /c/work / -name x",
+         "bash -c 'find / -name x'", "/usr/bin/find / -maxdepth 5 -name x"])
+def test_find_from_the_root_warns_and_names_the_way_through(command, git_bash):
+    reason = judge("Bash", command)
+    assert "FIND_ROOT=1" in reason and "registry" in reason
+
+
+@params(["FIND_ROOT=1 find / -name x", "env FIND_ROOT=1 find / -name x", "FIND_ROOT=1 timeout 60 find / -name x",
+         "find / -path /proc -prune -o -name x -print", "find / -xdev -name x", "find / -maxdepth 2 -name x",
+         "find . -name x", "find /c/work -name x", "find /c -name x", "find /etc -path '/proc' -name x",
+         "wsl -d Fedora -- find / -name x", "ssh -o BatchMode=yes h 'find / -name x'", "echo 'find / -name x'"])
+def test_find_allowed(command, git_bash):
+    assert judge("Bash", command) is None
+
+
+def test_find_from_the_root_is_no_concern_off_windows(monkeypatch):
+    monkeypatch.setattr(guard, "GIT_BASH", False)
+    assert judge("Bash", "find / -name x") is None
+
+
 def agent(**tool_input):
     return guard.judge({"tool": {"kind": "other", "name": "Agent", "input": tool_input}})
 

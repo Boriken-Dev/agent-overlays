@@ -695,6 +695,40 @@ def check_remote(name, args):
                       "(and -o ConnectTimeout=N)." % low)
 
 
+GIT_BASH = sys.platform in ("win32", "cygwin", "msys")
+_REGISTRY = re.compile(r"^/+(?:proc(?:/registry[^/]*(?:/.*)?)?)?$")
+
+
+def check_find_root(command, name, args, context):
+    """Git Bash shows the Windows registry as files below /proc/registry, and `find` keeps a handle for
+    each key it walks until it ends: millions of them, and gigabytes of kernel memory."""
+    if not GIT_BASH or context.ps or context.linux or base_name(name) != "find":
+        return
+    if any(w.text == "FIND_ROOT=1" for w in command.words):
+        return
+    texts = [w.text for w in args]
+    while texts and texts[0] in ("-H", "-L", "-P"):
+        texts.pop(0)
+    roots = []
+    for text in texts:
+        if text.startswith("-") or text in ("(", "!"):
+            break
+        roots.append(posixpath.normpath(text))
+    walked = [root for root in roots if _REGISTRY.match(root)]
+    if not walked or "-xdev" in texts or "-mount" in texts:
+        return
+    if "-prune" in texts and any(t.startswith("/proc") for t in texts[len(roots):]):
+        return
+    depth = texts[texts.index("-maxdepth") + 1:][:1] if "-maxdepth" in texts else []
+    if depth and depth[0].isdigit() and int(depth[0]) <= 2:
+        return
+    raise Refused("in Git Bash, find %s also walks the Windows registry (/proc/registry) and keeps a handle for "
+                  "every key, which fills the machine's memory; -not -path does not stop it. Name a folder, or use "
+                  "git ls-files or a file-search tool; for a whole drive, find /c. If it must start there, skip "
+                  "that folder: find / -path /proc -prune -o -name NAME -print. To run it as it is, put "
+                  "FIND_ROOT=1 in front, and see that it ends." % walked[0])
+
+
 def inner_shell(name, args, ps):
     """``(script, is PowerShell)`` when the command hands a string or words to another shell here."""
     low = base_name(name)
@@ -717,9 +751,10 @@ def inner_shell(name, args, ps):
 
 
 class Context:
-    def __init__(self, source, ps, cwd):
+    def __init__(self, source, ps, cwd, linux=False):
         self.source = source
         self.ps = ps
+        self.linux = linux      # a command handed to WSL
         self.cwd = cwd
         self.commands = Lexer(source, ps).run()
         self.variables = {}     # name -> literal value assigned in this command
@@ -767,9 +802,9 @@ class Context:
             self.variables[key] = value
 
 
-def check_shell(source, ps, cwd, nested=False, depth=0):
+def check_shell(source, ps, cwd, nested=False, depth=0, linux=False):
     """Raise :class:`Refused` for a shell command that breaks a rule."""
-    context = Context(source, ps, cwd)
+    context = Context(source, ps, cwd, linux)
     loops = False
     sleeps = False
     for command in context.commands:
@@ -789,14 +824,15 @@ def check_shell(source, ps, cwd, nested=False, depth=0):
         check_scratch_delete(command, name, args, wrappers, context)
         check_start_process(command, name, args, context)
         check_remote(name, args)
+        check_find_root(command, name, args, context)
         if low in _CD and args:
             context.cwd = normalize(args[-1].text, context.cwd, context.variables)
         if depth < MAX_DEPTH:
             inner = inner_shell(name, args, ps)
             if inner:
-                check_shell(inner[0], inner[1], context.cwd, True, depth + 1)
+                check_shell(inner[0], inner[1], context.cwd, True, depth + 1, linux or low == "wsl")
             elif low in ("bash", "sh") and command.body:
-                check_shell(command.body, False, context.cwd, True, depth + 1)
+                check_shell(command.body, False, context.cwd, True, depth + 1, linux)
     # Last, so a call that also harms other work is refused for that reason.
     for command in context.commands:
         if command.words:
