@@ -120,8 +120,8 @@ REQUIRED = object()
 
 
 class Key(NamedTuple):
-    """One build.cfg key. `kind` is str, int, bool, strs (list of strings), map (string to string), strmap (a string or a map),
-    table (fixed keys) or tables (a list of tables with fixed keys)."""
+    """One build.cfg key. `kind` is str, int, bool, strs (list of strings), `str or strs` (a string or a list of them), map
+    (string to string), strmap (a string or a map), table (fixed keys) or tables (a list of tables with fixed keys)."""
 
     kind: str
     default: Any
@@ -174,13 +174,13 @@ def default_of(key: Key) -> Any:
 
 def _check(value: Any, key: Key, path: str, errors: list[str]) -> Any:
     kind = key.kind
-    if kind == "str" and isinstance(value, str):
+    if kind in ("str", "str or strs") and isinstance(value, str):
         return value
     if kind == "int" and isinstance(value, int) and not isinstance(value, bool):
         return value
     if kind == "bool" and isinstance(value, bool):
         return value
-    if kind == "strs" and isinstance(value, list) and all(isinstance(v, str) for v in value):
+    if kind in ("strs", "str or strs") and isinstance(value, list) and all(isinstance(v, str) for v in value):
         return list(value)
     if kind in ("map", "strmap") and isinstance(value, dict) and all(isinstance(v, str) for v in value.values()):
         return dict(value)
@@ -263,7 +263,7 @@ class Ctx:
         self.config = config
         self._cfg: Table | None = None
         self.quick = False
-        self.pubspec_lock: Path | None = None
+        self.pubspec_locks: list[Path] = []
 
     @property
     def cfg(self) -> Table:
@@ -2055,7 +2055,7 @@ def dir_problems(ctx: Ctx, deps: Path, overrides: dict[str, Path] | None, deep: 
 
 
 def prepare(ctx: Ctx, args: argparse.Namespace) -> None:
-    ctx.pubspec_lock = getattr(args, "pubspec_lock", None)
+    ctx.pubspec_locks = list(getattr(args, "pubspec_lock", None) or [])
     ctx.quick = bool(getattr(args, "quick", False))
 
 
@@ -2792,7 +2792,7 @@ def add_deps(sub: argparse._SubParsersAction) -> None:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--cargo-lock", type=Path, metavar="FILE", help="read this Cargo.lock instead of the repository's")
     common.add_argument("--deps", type=Path, metavar="DIR", help="the deps checkout (default: `deps path`)")
-    common.add_argument("--pubspec-lock", type=Path, metavar="FILE", help="read this pubspec.lock instead of [deps.pub] lock")
+    common.add_argument("--pubspec-lock", type=Path, metavar="FILE", action="append", help="read this pubspec.lock instead of [deps.pub] lock (repeatable)")
     only = argparse.ArgumentParser(add_help=False)
     only.add_argument("--vendor", metavar="FOLDER", help="only this [[deps.vendor]] folder (default: every vendor; `use` takes the first); --cargo-lock then replaces its lock")
     pub_cache = argparse.ArgumentParser(add_help=False)
@@ -2884,9 +2884,9 @@ PUB_HOSTED_URL = "https://pub.dev"
 SCHEMA["deps"].keys["pub"] = Key(
     "table",
     None,
-    "Dart packages of the Flutter app on the deps branch (off when `lock` is empty).",
+    "Dart packages of the Flutter apps on the deps branch (off when `lock` is empty).",
     {
-        "lock": Key("str", "", "The app's pubspec.lock, relative to the repository."),
+        "lock": Key("str or strs", "", "The app's pubspec.lock, relative to the repository, or a list of them: the branch carries the packages of all of them."),
         "drop": Key("strs", PUB_DROP, "Directories at a package's top that are left out."),
         "require": Key("strs", [], "Packages that must be in the pub cache whatever pub resolves (for example a desktop build's tray and window packages)."),
         "git": Key("str", "checkout", "`checkout`: the lock's package folders of pub/git/REPO-REV/ (without .git) are on the branch; `record`: git packages are only listed in manifest.json."),
@@ -3042,35 +3042,42 @@ def default_pub_cache(environ: dict[str, str] | os._Environ) -> Path:
     return Path.home() / ".pub-cache"
 
 
-def pubspec_lock_of(ctx: Ctx) -> Path | None:
-    chosen = getattr(ctx, "pubspec_lock", None)
-    if chosen:
-        return Path(chosen)
-    return ctx.root / ctx.cfg.deps.pub.lock if ctx.cfg.deps.pub.lock else None
+def pubspec_locks_of(ctx: Ctx) -> list[Path]:
+    """The apps' pubspec.lock files: every --pubspec-lock, else each path of `[deps.pub] lock`."""
+    if ctx.pubspec_locks:
+        return list(ctx.pubspec_locks)
+    lock = ctx.cfg.deps.pub.lock
+    return list(dict.fromkeys(ctx.root / path for path in ([lock] if isinstance(lock, str) else lock) if path))
 
 
-def pub_packages(ctx: Ctx) -> list[Package]:
-    """The packages the deps branch carries: those of `[deps.pub] lock` and of `[flutter] tools_lock`, once each.
+def lock_name(ctx: Ctx, path: Path, among: list[Path]) -> str:
+    """How a message names a lock: the file's name, or its place in the repository when there are several."""
+    if len(among) < 2:
+        return path.name
+    return path.relative_to(ctx.root).as_posix() if path.is_relative_to(ctx.root) else str(path)
 
-    The tools lock is Flutter's own tool: the offline SDK install reads its packages from the branch.
+
+def pub_locked(ctx: Ctx) -> list[tuple[Package, Path]]:
+    """The packages the deps branch carries, once each, with the first lock that names each.
+
+    Those of every `[deps.pub] lock` and of `[flutter] tools_lock` (Flutter's own tool, whose packages the offline
+    SDK install reads from the branch). Two versions of one package are two packages.
     """
-    packages: list[Package] = []
-    seen: set[tuple[str, str, str]] = set()
-    paths = [pubspec_lock_of(ctx)]
+    paths = pubspec_locks_of(ctx)
+    for path in paths:
+        if not path.is_file():
+            raise Problem(f"{'--pubspec-lock' if ctx.pubspec_locks else '[deps.pub] lock'}: {path} is not a file")
     given = ctx.cfg.flutter.tools_lock
     if given:
         tools = ctx.root / given
         if not tools.is_file():
             raise Problem(f"[flutter] tools_lock: {given} is not a file")
         paths.append(tools)
+    found: dict[tuple[str, str, str, str], tuple[Package, Path]] = {}
     for path in paths:
-        if path is None:
-            continue
         for p in parse_pubspec_lock(path.read_text(encoding="utf-8")):
-            if (p.source, p.key, p.path) not in seen:
-                seen.add((p.source, p.key, p.path))
-                packages.append(p)
-    return packages
+            found.setdefault((p.source, p.host if p.source == "hosted" else "", p.key, p.path), (p, path))
+    return list(found.values())
 
 
 def cdn_files(ctx: Ctx) -> list[dict]:
@@ -3127,10 +3134,9 @@ def pub_folder(path: str) -> str:
 
 def sync_pub(ctx: Ctx, deps_dir: Path, args: Any) -> tuple[list[str], dict]:
     cfg = ctx.cfg.deps.pub
-    lock_path = pubspec_lock_of(ctx)
-    if lock_path is None and not ctx.cfg.flutter.tools_lock:
+    if not pubspec_locks_of(ctx) and not ctx.cfg.flutter.tools_lock:
         return [], {}
-    packages = [p for p in pub_packages(ctx) if p.source in ("hosted", "git")]
+    packages = [p for p, _ in pub_locked(ctx) if p.source in ("hosted", "git")]
     chosen = getattr(args, "pub_cache", None)
     cache = Path(chosen) if chosen else Path(cfg.cache) if cfg.cache else default_pub_cache(os.environ)
     allow = Allow(ctx.cfg.deps.allow)
@@ -3259,17 +3265,17 @@ def pub_check(ctx: Ctx, view: Any, lock: Lock) -> tuple[list[str], list[str]]:
     the locked revision (`checkout`), or only listed in the manifest (`record`).
     """
     cfg = ctx.cfg.deps.pub
-    lock_path = pubspec_lock_of(ctx)
-    if lock_path is None and not ctx.cfg.flutter.tools_lock:
+    paths = pubspec_locks_of(ctx)
+    if not paths and not ctx.cfg.flutter.tools_lock:
         return [], []
     found: list[str] = []
-    packages = pub_packages(ctx)
-    lock_name = lock_path.name if lock_path else Path(ctx.cfg.flutter.tools_lock).name
+    packages = pub_locked(ctx)
+    every = ", ".join(lock_name(ctx, p, paths) for p in paths) or Path(ctx.cfg.flutter.tools_lock).name
     if not packages:
-        found.append(f"{lock_name} names no package")
+        found.append(f"{every} names no package")
     manifest = json.loads(view.read(MANIFEST) or b"{}") if cfg.git == "record" else {}
     recorded = {(g.get("package"), g.get("ref")) for g in manifest.get("pub", {}).get("gitDependencies", [])}
-    for package in packages:
+    for package, named_in in packages:
         if package.source == "hosted":
             where = f"pub/hosted/{package.host}/{package.key}"
             have = view.exists(where)
@@ -3283,9 +3289,9 @@ def pub_check(ctx: Ctx, view: Any, lock: Lock) -> tuple[list[str], list[str]]:
         else:
             continue
         if not have:
-            found.append(f"{lock_name} names {package.name} {package.version}, but there is no {where}; refresh the deps branch")
-    hosted_names = {p.name for p in packages if p.source == "hosted"}
-    found += [f"required package {name} is not in {lock_name}" for name in cfg.require if name not in hosted_names]
+            found.append(f"{lock_name(ctx, named_in, paths)} names {package.name} {package.version}, but there is no {where}; refresh the deps branch")
+    hosted_names = {p.name for p, _ in packages if p.source == "hosted"}
+    found += [f"required package {name} is not in {every}" for name in cfg.require if name not in hosted_names]
     return found, []
 
 
@@ -3664,7 +3670,7 @@ def seed_bare(cache: Path, package: Package) -> None:
 
 
 def offline_plan(
-    ctx: Ctx, deps: Path | None, user_cache: Path, cargo_lock: Path | None, pubspec_lock: Path | None, cargo_out: Path | None = None,
+    ctx: Ctx, deps: Path | None, user_cache: Path, cargo_lock: Path | None, pubspec_locks: list[Path], cargo_out: Path | None = None,
     vendor: Vendor | None = None,
 ) -> dict:
     """{cache, reason, cargo_home}: the seeded pub cache and cargo home, or why a build must go online.
@@ -3677,33 +3683,44 @@ def offline_plan(
         return plan
     cfg = ctx.cfg.deps.pub
     target = ctx.root / ctx.cfg.offline.cache_dir
-    if pubspec_lock is not None and pubspec_lock.is_file():
-        wanted = [p for p in parse_pubspec_lock(pubspec_lock.read_text(encoding="utf-8")) if p.source in ("hosted", "git")]
-        hosted = [p for p in wanted if p.source == "hosted"]
-        git = [p for p in wanted if p.source == "git"]
+    locks = [path for path in pubspec_locks if path.is_file()]
+    if locks and len(locks) < len(pubspec_locks):
+        gone = [lock_name(ctx, path, pubspec_locks) for path in pubspec_locks if path not in locks]
+        plan["reason"] = f"no such pubspec.lock: {', '.join(gone)}"
+        return plan
+    # Every lock's own entries, so that each lock's hashes are held to the branch's.
+    wanted = [(p, path) for path in locks for p in parse_pubspec_lock(path.read_text(encoding="utf-8")) if p.source in ("hosted", "git")]
+    hosted = [p for p, _ in wanted if p.source == "hosted"]
+    git = [p for p, _ in wanted if p.source == "git"]
+    if locks:
         if any(p.url != PUB_HOSTED_URL for p in hosted):
             plan["reason"] = "a hosted package comes from a host other than pub.dev"
             return plan
-        absent = [p.key for p in hosted if not (deps / "pub" / "hosted" / p.host / p.key).is_dir()]
+        absent = list(dict.fromkeys(p.key for p in hosted if not (deps / "pub" / "hosted" / p.host / p.key).is_dir()))
         if absent:
             plan["reason"] = f"the deps branch lacks hosted packages: {', '.join(absent[:5])}"
             return plan
-        differs = []
-        for p in hosted:
+        differs: dict[str, str] = {}
+        for p, path in wanted:
             recorded = deps / "pub" / "hosted-hashes" / p.host / f"{p.key}.sha256"
-            if recorded.is_file() and recorded.read_text(encoding="utf-8").strip() != p.sha256:
-                differs.append(p.key)
+            if p.source == "hosted" and recorded.is_file() and recorded.read_text(encoding="utf-8").strip() != p.sha256:
+                differs.setdefault(p.key, lock_name(ctx, path, locks))
         if differs:
-            plan["reason"] = f"the deps branch's package hashes differ from {pubspec_lock.name}: {', '.join(sorted(differs)[:5])}"
+            names = ", ".join(dict.fromkeys(differs.values()))
+            plan["reason"] = f"the deps branch's package hashes differ from {names}: {', '.join(sorted(differs)[:5])}"
             return plan
         if cfg.git == "record":
             missing = [p for p in git if not (user_cache / "git" / p.key).is_dir()]
             if missing:
-                listing = ", ".join(f"{p.name} {p.resolved_ref[:12]}" for p in missing)
+                listing = ", ".join(dict.fromkeys(f"{p.name} {p.resolved_ref[:12]}" for p in missing))
                 plan["reason"] = f"git dependencies are not in the pub cache {user_cache}: {listing}"
                 return plan
         else:
-            absent_git = [p.key for p in git if not (deps / "pub" / "git" / p.key).is_dir()]
+            absent_git = list(dict.fromkeys(
+                p.key if pub_folder(p.path) == "." else f"{p.key}/{pub_folder(p.path)}"
+                for p in git
+                if not (deps / "pub" / "git" / p.key / pub_folder(p.path) / "pubspec.yaml").is_file()
+            ))  # fmt: skip
             if absent_git:
                 plan["reason"] = f"the deps branch lacks git checkouts: {', '.join(absent_git[:5])}"
                 return plan
@@ -3715,7 +3732,7 @@ def offline_plan(
             plan["reason"] = f"the deps branch's {vendor.folder}/ does not cover {cargo_lock.name if cargo_lock else vendor.lock or vendor.item}: {problem}"
             return plan
         plan["cargo_home"] = info["cargo_home"]
-    if pubspec_lock is not None and pubspec_lock.is_file():
+    if locks:
         for p in hosted:
             seed(deps / "pub" / "hosted" / p.host / p.key, target / "hosted" / p.host / p.key)
             seed(deps / "pub" / "hosted" / p.host / ".cache" / f"{p.name}-versions.json", target / "hosted" / p.host / ".cache" / f"{p.name}-versions.json")
@@ -3724,6 +3741,10 @@ def offline_plan(
             if cfg.git == "checkout":
                 destination = target / "git" / p.key
                 seed(deps / "pub" / "git" / p.key, destination)
+                # A checkout seeded before the lock that names this folder was there lacks it.
+                folder = pub_folder(p.path)
+                if not (destination / folder / "pubspec.yaml").is_file():
+                    shutil.copytree(deps / "pub" / "git" / p.key / folder, destination / folder, dirs_exist_ok=True)
                 # Pub takes a git package from its checkout once the checkout has .git/pub-packages and its
                 # bare repository resolves the revision; git cannot carry a .git path, so the branch has neither.
                 (destination / ".git").mkdir(exist_ok=True)
@@ -3741,7 +3762,7 @@ def make_plan(ctx: Ctx, args: argparse.Namespace) -> dict:
     vendor = chosen_vendors(ctx, args, False)[0]
     override = lock_overrides(ctx, args).get(vendor.folder)
     cargo_lock = override or (ctx.root / vendor.lock if vendor.lock else None)
-    ctx.pubspec_lock = args.pubspec_lock
+    ctx.pubspec_locks = list(args.pubspec_lock or [])
     try:
         deps = find_deps(ctx, args.deps)
     except Problem as problem:
@@ -3749,7 +3770,7 @@ def make_plan(ctx: Ctx, args: argparse.Namespace) -> dict:
         reason = str(problem)
     chosen = args.pub_cache
     user_cache = Path(chosen) if chosen else Path(ctx.cfg.deps.pub.cache) if ctx.cfg.deps.pub.cache else default_pub_cache(os.environ)
-    plan = offline_plan(ctx, deps, user_cache, cargo_lock, pubspec_lock_of(ctx), args.out, vendor)
+    plan = offline_plan(ctx, deps, user_cache, cargo_lock, pubspec_locks_of(ctx), args.out, vendor)
     if deps is None:
         plan["reason"] = reason
     return plan
@@ -3846,7 +3867,7 @@ def add_offline(sub: argparse._SubParsersAction) -> None:
     common.add_argument("--deps", type=Path, metavar="DIR", help="the deps checkout (default: `deps path`)")
     common.add_argument("--vendor", metavar="FOLDER", help="the [[deps.vendor]] folder whose cargo home is written (default: the first)")
     common.add_argument("--cargo-lock", type=Path, metavar="FILE", help="read this Cargo.lock instead of the repository's")
-    common.add_argument("--pubspec-lock", type=Path, metavar="FILE", help="read this pubspec.lock instead of [deps.pub] lock")
+    common.add_argument("--pubspec-lock", type=Path, metavar="FILE", action="append", help="read this pubspec.lock instead of [deps.pub] lock (repeatable)")
     common.add_argument("--pub-cache", type=Path, metavar="DIR", help="the user's pub cache, only read (git packages recorded, not vendored, come from it)")
     common.add_argument("--out", type=Path, metavar="DIR", help="where the cargo home is written (default: a temp directory named for the lock)")
     plan = commands.add_parser("plan", parents=[common], help="seed the pub cache and write the cargo home from the deps checkout, or say why not")

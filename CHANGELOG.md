@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - engineering: the command hook stops `find /` in Git Bash on Windows, which also walks the registry and fills the machine's memory, and says what to run instead; `FIND_ROOT=1 find / ...` runs it all the same.
 - release: `build.py deps subset PKG... --out DIR` writes what builds some members of a Cargo workspace with no network, with only the crates they need from the deps branch, and prints the cargo line to run there (`--features`, `--no-default-features`, `--target`, and `--dev` for a folder where their tests run).
+- release: `[deps.pub] lock` in `build.cfg` also takes a list of `pubspec.lock` files, and `--pubspec-lock` may be repeated: the deps branch carries the packages of all of them, and one offline pub cache serves every app.
 
 ### Changed
 

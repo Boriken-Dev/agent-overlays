@@ -1174,6 +1174,172 @@ def test_a_tools_lock_that_is_not_a_file_stops_the_refresh(build, app, capsys):
     assert "[flutter] tools_lock: tools/flutter_tools.lock is not a file" in capsys.readouterr().err
 
 
+# --- several apps, each with its lock -----------------------------------------------------------------------------------
+
+
+def hosted_entry(name: str, version: str, sha: str) -> str:
+    return f'  {name}:\n    dependency: "direct main"\n    description:\n      name: {name}\n      sha256: "{sha}"\n      url: "https://pub.dev"\n    source: hosted\n    version: "{version}"\n'
+
+
+# A second app: another version of async, the same tray_manager, one package of its own and another folder of
+# the git repository the first app takes a package from, at the same revision.
+CLI_PUBSPEC = (
+    "packages:\n"
+    + hosted_entry("async", "2.12.0", "eeee")
+    + hosted_entry("tray_manager", "0.5.0", "bbbb")
+    + hosted_entry("cli_only", "1.0.0", "ffff")
+    + f'  gitother:\n    dependency: "direct main"\n    description:\n      path: "pkg/other"\n      ref: HEAD\n      resolved-ref: "{"1" * 40}"\n'
+    '      url: "https://example.test/org/gitpkg.git"\n    source: git\n    version: "0.1.0"\n'
+    'sdks:\n  dart: ">=3.0.0 <4.0.0"\n'
+)
+TWO_LOCKS = CFG.replace('lock = "app/pubspec.lock"', 'lock = ["app/pubspec.lock", "cli/pubspec.lock"]')
+
+
+@pytest.fixture
+def two_apps(build, app):
+    root, cache, deps = app
+    hosted = cache / "hosted" / "pub.dev"
+    for name, version, sha in (("async", "2.12.0", "eeee"), ("cli_only", "1.0.0", "ffff")):
+        (hosted / f"{name}-{version}").mkdir()
+        (hosted / f"{name}-{version}" / "pubspec.yaml").write_text(f"name: {name}\nversion: {version}\n", encoding="utf-8")
+        (cache / "hosted-hashes" / "pub.dev" / f"{name}-{version}.sha256").write_text(sha, encoding="utf-8")
+    (cache / "git" / GIT_KEY / "pkg" / "other").mkdir(parents=True)
+    (cache / "git" / GIT_KEY / "pkg" / "other" / "pubspec.yaml").write_text("name: gitother\n", encoding="utf-8")
+    (root / "cli").mkdir()
+    (root / "cli" / "pubspec.lock").write_text(CLI_PUBSPEC, encoding="utf-8")
+    ctx_for(build, root, TWO_LOCKS)
+    return root, cache, deps
+
+
+def test_a_list_of_locks_carries_each_package_once_and_both_versions_of_one(build, two_apps):
+    root, cache, deps = two_apps
+    assert sync(build, root, cache, deps) == 0
+    manifest = json.loads((deps / "manifest.json").read_text())["pub"]
+    assert manifest["packages"] == ["async-2.11.0", "async-2.12.0", "cli_only-1.0.0", "tray_manager-0.5.0"]
+    pub = tree_of(deps / "pub")
+    assert {f"hosted/pub.dev/async-{v}/pubspec.yaml" for v in ("2.11.0", "2.12.0")} <= pub
+    assert {f"hosted-hashes/pub.dev/async-{v}.sha256" for v in ("2.11.0", "2.12.0")} <= pub
+    assert "hosted/pub.dev/.cache/async-versions.json" in pub
+    assert {f"git/{GIT_KEY}/pkg/{name}/pubspec.yaml" for name in ("inner", "other")} <= pub
+    before = tree_of(deps)
+    assert sync(build, root, cache, deps) == 0 and tree_of(deps) == before
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 0
+    (root / "cli" / "pubspec.lock").write_text("packages:\n", encoding="utf-8")
+    assert sync(build, root, cache, deps) == 0
+    pub = tree_of(deps / "pub")
+    assert not any("async-2.12.0" in p or "cli_only" in p or "pkg/other" in p for p in pub)
+    assert f"git/{GIT_KEY}/pkg/inner/pubspec.yaml" in pub and "hosted/pub.dev/async-2.11.0/pubspec.yaml" in pub
+
+
+def test_check_names_the_lock_that_names_a_missing_package(build, two_apps, capsys):
+    root, cache, deps = two_apps
+    assert sync(build, root, cache, deps) == 0
+    shutil.rmtree(deps / "pub" / "hosted" / "pub.dev" / "async-2.12.0")
+    shutil.rmtree(deps / "pub" / "hosted" / "pub.dev" / "tray_manager-0.5.0")
+    capsys.readouterr()
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 1
+    err = capsys.readouterr().err
+    assert "cli/pubspec.lock names async 2.12.0, but there is no pub/hosted/pub.dev/async-2.12.0" in err
+    assert err.count("names tray_manager 0.5.0") == 1 and "app/pubspec.lock names tray_manager" in err
+
+
+def test_the_pubspec_lock_flag_replaces_the_list_and_repeats(build, two_apps, tmp_path, capsys):
+    root, cache, deps = two_apps
+    ctx_for(build, root, CFG)
+    assert sync(build, root, cache, deps) == 0
+    check = ["--root", str(root), "deps", "check", "--deps", str(deps)]
+    both = ["--pubspec-lock", str(root / "app" / "pubspec.lock"), "--pubspec-lock", str(root / "cli" / "pubspec.lock")]
+    assert build.main(check) == 0
+    capsys.readouterr()
+    assert build.main([*check, *both]) == 1
+    assert "cli/pubspec.lock names cli_only 1.0.0" in capsys.readouterr().err
+    assert sync(build, root, cache, deps, *both) == 0
+    assert build.main([*check, *both]) == 0
+    capsys.readouterr()
+    code, result = plan(build, root, deps, cache, capsys, *both, "--out", str(tmp_path / "home"))
+    assert code == 0 and (Path(result["cache"]) / "hosted" / "pub.dev" / "cli_only-1.0.0").is_dir()
+
+
+def test_the_offline_plan_seeds_every_apps_packages_into_one_cache(build, two_apps, tmp_path, capsys):
+    root, cache, deps = two_apps
+    assert sync(build, root, cache, deps) == 0
+    capsys.readouterr()
+    code, result = plan(build, root, deps, cache, capsys, "--out", str(tmp_path / "home"))
+    assert code == 0 and result["reason"] is None
+    target = Path(result["cache"])
+    for key in ("async-2.11.0", "async-2.12.0", "cli_only-1.0.0", "tray_manager-0.5.0"):
+        assert (target / "hosted" / "pub.dev" / key / "pubspec.yaml").is_file()
+        assert (target / "hosted-hashes" / "pub.dev" / f"{key}.sha256").is_file()
+    listing = (target / "git" / GIT_KEY / ".git" / "pub-packages").read_text(encoding="utf-8")
+    assert listing == "pkg/inner\npkg/other"
+
+
+def test_a_cache_seeded_for_one_app_gains_the_folder_the_next_lock_names(build, two_apps, tmp_path, capsys):
+    root, cache, deps = two_apps
+    assert sync(build, root, cache, deps) == 0
+    capsys.readouterr()
+    out = ["--out", str(tmp_path / "home")]
+    ctx_for(build, root, CFG)
+    checkout = root / "target" / "offline-pub-cache" / "git" / GIT_KEY
+    assert plan(build, root, deps, cache, capsys, *out)[0] == 0
+    shutil.rmtree(checkout / "pkg" / "other")
+    ctx_for(build, root, TWO_LOCKS)
+    assert plan(build, root, deps, cache, capsys, *out)[0] == 0
+    assert (checkout / "pkg" / "other" / "pubspec.yaml").is_file()
+    assert (checkout / ".git" / "pub-packages").read_text(encoding="utf-8") == "pkg/inner\npkg/other"
+
+
+def test_the_offline_plan_holds_every_lock_to_the_branch(build, two_apps, capsys):
+    root, cache, deps = two_apps
+    assert sync(build, root, cache, deps) == 0
+    capsys.readouterr()
+    # The same name and version with another hash than the first app's: the branch holds one of the two.
+    lock = root / "cli" / "pubspec.lock"
+    lock.write_text(CLI_PUBSPEC.replace('"bbbb"', '"9999"'), encoding="utf-8")
+    code, result = plan(build, root, deps, cache, capsys)
+    assert code == 1 and result["reason"] == "the deps branch's package hashes differ from cli/pubspec.lock: tray_manager-0.5.0"
+    lock.write_text(CLI_PUBSPEC, encoding="utf-8")
+    shutil.rmtree(deps / "pub" / "git" / GIT_KEY / "pkg" / "other")
+    code, result = plan(build, root, deps, cache, capsys)
+    assert code == 1 and result["reason"] == f"the deps branch lacks git checkouts: {GIT_KEY}/pkg/other"
+    lock.unlink()
+    code, result = plan(build, root, deps, cache, capsys)
+    assert code == 1 and result["cache"] is None and result["reason"] == "no such pubspec.lock: cli/pubspec.lock"
+
+
+def test_a_listed_lock_that_is_not_there_stops_the_refresh_and_the_check(build, two_apps, capsys):
+    root, cache, deps = two_apps
+    (root / "cli" / "pubspec.lock").unlink()
+    (deps / "crates").mkdir(parents=True)
+    assert sync(build, root, cache, deps) == 1
+    assert build.main(["--root", str(root), "deps", "check", "--deps", str(deps)]) == 1
+    assert capsys.readouterr().err.count("cli" + os.sep + "pubspec.lock is not a file") == 2
+
+
+@pytest.mark.parametrize("value", ['"app/pubspec.lock"', '["app/pubspec.lock"]', '["app/pubspec.lock", "app/pubspec.lock"]'])
+def test_one_lock_is_the_same_as_a_string_or_a_list(build, app, value):
+    root, cache, deps = app
+    ctx_for(build, root, CFG.replace('"app/pubspec.lock"', value))
+    assert sync(build, root, cache, deps) == 0
+    assert json.loads((deps / "manifest.json").read_text())["pub"]["packages"] == ["async-2.11.0", "tray_manager-0.5.0"]
+
+
+@pytest.mark.parametrize("value", ['""', "[]", '[""]'])
+def test_an_empty_lock_or_list_is_off(build, app, value):
+    root, cache, deps = app
+    ctx_for(build, root, f"[deps.pub]\nlock = {value}\n")
+    assert sync(build, root, cache, deps) == 0
+    assert not (deps / "pub").exists()
+
+
+def test_the_lock_key_takes_a_string_or_a_list_of_strings(build):
+    with pytest.raises(build.Problem, match=r"deps\.pub\.lock: expected str or strs, found list"):
+        build.parse_config('[deps.pub]\nlock = ["a", 1]\n')
+    with pytest.raises(build.Problem, match=r"deps\.pub\.lock: expected str or strs, found int"):
+        build.parse_config("[deps.pub]\nlock = 1\n")
+    assert "deps.pub.lock  (str or strs, '')" in build.config_help()
+
+
 # --- the engine release on the deps branch ----------------------------------------------------------------------------
 
 ENGINE_HASH = "e" * 40

@@ -137,6 +137,12 @@ A section the configuration leaves out is off.
   `examples`, `benchmark`, `benchmarks`, `doc`, `docs`, `.github`) and every file the scanner would refuse are left out and
   listed in the manifest. `require` names packages that must be present whatever pub resolves. `deps check` fails on any
   hosted or git package the lock names that the branch lacks.
+- `lock` also takes a list, for a repository with several apps:
+  `lock = ["app/pubspec.lock", "cli/pubspec.lock"]`. The branch carries the packages of all of them, once each, and two
+  versions of one package are two packages, both carried. Every listed file must exist. `deps check` names the lock that
+  names what is missing, `require` is met by any of them, and `offline plan` holds each lock's hashes to the branch and
+  seeds one pub cache from which `pub get --offline --enforce-lockfile` works for each app. `--pubspec-lock FILE`
+  replaces the whole list, and may be given more than once.
 - `[deps.cdn] index = "app/tool/cdn_files.json"` (`{"files": [{"host", "path", "sha256"}]}`) fills `cdn/HOST/PATH`, each file
   verified against its hash; `hosts` limits the index to some hosts.
 - `[deps.engine] folder = "engine"` puts the pinned engine's release on the deps branch (off while `folder` is empty):
@@ -151,7 +157,7 @@ A section the configuration leaves out is off.
   its hash, and a file the manifest does not list; `manifest.json` records `engine`. `sdk install --deps DIR` then reads
   `DIR/engine/REVISION/` instead of the release, with no network request (a file that is not its manifest's refuses the
   install); a deps checkout without the folder, or none, says so and reads the release as before.
-- `offline plan [--json]` checks the deps checkout against `pubspec.lock` and `Cargo.lock`, seeds a pub cache below
+- `offline plan [--json]` checks the deps checkout against each `pubspec.lock` and `Cargo.lock`, seeds a pub cache below
   `target/offline-pub-cache` (git packages the branch only records come from the user's pub cache, which is only read) and
   writes the cargo home, or prints why a build must go online. For a git package of `git = "checkout"` it writes what pub
   needs to take the checkout without the network: `.git/pub-packages` lists each folder of the checkout that holds a
