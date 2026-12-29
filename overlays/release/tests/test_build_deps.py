@@ -846,6 +846,48 @@ def test_check_ref_for_a_commit_that_is_not_here_says_how_to_fetch_it(build, reg
     assert "is not here: git fetch --depth 1 origin" in capsys.readouterr().err
 
 
+def test_a_commit_view_answers_what_git_says_with_two_processes(build, registry, monkeypatch):
+    root, _, _ = registry
+    big = bytes(range(256)) * 10_000
+    entries = {f"cdn/host/f{n}": ("100644", b"body %d\n" % n) for n in range(40)}
+    entries |= {"cdn/empty": ("100644", b""), "cdn/big": ("100644", big), "cdn/caf\u00e9 1": ("100644", b"\xc3"),
+                "cdn-other/x": ("100644", b"x"), "link": ("120000", b"cdn/empty")}
+    commit = make_tree_commit(root, entries)
+    started = []
+    real = subprocess.Popen
+
+    class Counted(real):
+        def __init__(self, args, *rest, **kw):
+            started.append(args)
+            super().__init__(args, *rest, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", Counted)
+    with build.RefView(root, commit) as view:
+        for path, (_, body) in entries.items():
+            assert view.exists(path) and view.read(path) == body and view.digest(path) == build.sha256(body)
+        assert view.exists("cdn") and view.exists("cdn/host/") and not view.exists("cdn/f0")
+        assert view.read("cdn/none") is None and view.digest("cdn/none") is None and view.read("cdn") is None
+        assert view.files("cdn/") == view.files("cdn") == sorted(p[4:] for p in entries if p.startswith("cdn/"))
+        assert view.files("none") == []
+        reader = view._reader
+    assert len(started) == 2 and reader.poll() is not None
+
+
+def test_a_commit_view_says_which_file_git_does_not_hold(build, registry):
+    root, _, _ = registry
+    commit = make_tree_commit(root, {"cdn/a": ("100644", b"a lost body\n"), "cdn/b": ("100644", b"b\n")})
+    lost = git(root, "rev-parse", f"{commit}:cdn/a")
+    held = root / ".git" / "objects" / lost[:2] / lost[2:]
+    held.chmod(0o644)
+    held.unlink()
+    with build.RefView(root, commit) as view:
+        with pytest.raises(build.Problem, match="cdn/a: object"):
+            view.read("cdn/a")
+        assert view.read("cdn/b") == b"b\n"
+    with build.RefView(root, "f" * 40) as view, pytest.raises(build.Problem, match="is not in"):
+        view.exists("cdn/a")
+
+
 def test_quick_and_ref_cannot_be_combined(build, registry):
     root, _, _ = registry
     ctx_for(build, root)

@@ -28,6 +28,7 @@ import base64
 import collections
 import contextlib
 import fnmatch
+import functools
 import gzip
 import hashlib
 import http.server
@@ -1596,27 +1597,85 @@ class DirView:
 
 
 class RefView:
-    """A commit of the repository, for the same checks."""
+    """A commit of the repository, for the same checks: one git lists it and one answers every read, because a
+    process per file costs minutes on a branch of thousands. A context manager; closing it ends the reader."""
 
     def __init__(self, root: Path, commit: str) -> None:
         self.root, self.commit = root, commit
         self.label = f"deps at {commit[:12]}"
+        self._reader: subprocess.Popen[bytes] | None = None
+
+    def __enter__(self) -> RefView:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        reader, self._reader = self._reader, None
+        if reader:
+            reader.kill()
+            reader.wait()
+            reader.stdin.close()
+            reader.stdout.close()
+
+    @functools.cached_property
+    def _entries(self) -> dict[str, tuple[str, str]]:
+        """{path: (kind, object id)} of the commit's folders and files."""
+        done = subprocess.run(
+            ["git", "-C", str(self.root), "ls-tree", "-r", "-t", "-z", "--full-tree", self.commit], capture_output=True
+        )
+        if done.returncode != 0:
+            raise Problem(f"commit {self.commit} is not in {self.root}")
+        entries = {}
+        for entry in done.stdout.split(b"\0"):
+            if entry:
+                meta, _, raw = entry.partition(b"\t")
+                _, kind, sha = meta.decode().split()
+                entries[raw.decode("utf-8", "surrogateescape")] = (kind, sha)
+        return entries
+
+    def _pieces(self, rel: str) -> Iterator[bytes] | None:
+        """A file's bytes in pieces, to be read to the end before the next file; None when it is not there."""
+        kind, sha = self._entries.get(rel.rstrip("/"), ("", ""))
+        if kind != "blob":
+            return None
+        if self._reader is None:
+            self._reader = subprocess.Popen(
+                ["git", "-C", str(self.root), "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            )
+        self._reader.stdin.write(sha.encode() + b"\n")
+        self._reader.stdin.flush()
+        header = self._reader.stdout.readline().split()
+        if len(header) != 3:
+            raise Problem(f"{rel}: object {sha} of commit {self.commit} is not in {self.root}")
+        return self._body(self._reader, rel, int(header[2]))
+
+    def _body(self, reader: subprocess.Popen[bytes], rel: str, left: int) -> Iterator[bytes]:
+        while left:
+            piece = reader.stdout.read(min(left, 1 << 20))
+            if not piece:
+                raise Problem(f"{rel}: git stopped while reading it from commit {self.commit}")
+            left -= len(piece)
+            yield piece
+        reader.stdout.read(1)
 
     def exists(self, rel: str) -> bool:
-        return git_ok("cat-file", "-e", f"{self.commit}:{rel}", cwd=self.root)
+        return self._entries.get(rel.rstrip("/"), ("", ""))[0] in ("blob", "tree")
 
     def read(self, rel: str) -> bytes | None:
-        done = subprocess.run(["git", "-C", str(self.root), "show", f"{self.commit}:{rel}"], capture_output=True)
-        return done.stdout if done.returncode == 0 else None
+        pieces = self._pieces(rel)
+        return None if pieces is None else b"".join(pieces)
 
     def digest(self, rel: str) -> str | None:
-        body = self.read(rel)
-        return None if body is None else sha256(body)
+        pieces = self._pieces(rel)
+        if pieces is None:
+            return None
+        whole = hashlib.sha256()
+        for piece in pieces:
+            whole.update(piece)
+        return whole.hexdigest()
 
     def files(self, rel: str) -> list[str]:
-        done = subprocess.run(["git", "-C", str(self.root), "ls-tree", "-r", "--name-only", "-z", self.commit, "--", rel], capture_output=True)
-        names = done.stdout.decode("utf-8", "surrogateescape").split("\0") if done.returncode == 0 else []
-        return sorted(n.removeprefix(rel.rstrip("/") + "/") for n in names if n)
+        base = rel.rstrip("/") + "/"
+        return sorted(n.removeprefix(base) for n, (kind, _) in self._entries.items() if kind != "tree" and n.startswith(base))
 
 
 # Extra coverage checks and sync steps, added by the sections below (pub, CDN).
@@ -1947,19 +2006,19 @@ def ref_coverage(
     if scan is None:
         return [f"deps at {commit[:12]} is not here: git fetch --depth 1 origin {commit}"], [], {}
     label = f"deps at {commit[:12]}"
-    view = RefView(ctx.root, commit)
     notes: list[str] = []
-    covered, locks = vendor_problems(ctx, view, lambda folder: scan.trees[folder], overrides, True, vendors, notes)
-    found = [f"{label}: {line}" for line in covered]
-    found += [f"{label}: {line}; the branch holds no such file" for line in scan.flagged]
-    more, more_notes = manifest_problems(view.read(MANIFEST), ctx, locks, vendors)
-    found += [f"{label}: {line}" for line in more]
-    notes += more_notes
-    primary = locks[vendors[0].folder][0] if vendors[0].folder in locks else Lock([], {}, {})
-    for check in DEPS_CHECKS:
-        extra, extra_notes = check(ctx, view, primary)
-        found += [f"{label}: {line}" for line in extra]
-        notes += extra_notes
+    with RefView(ctx.root, commit) as view:
+        covered, locks = vendor_problems(ctx, view, lambda folder: scan.trees[folder], overrides, True, vendors, notes)
+        found = [f"{label}: {line}" for line in covered]
+        found += [f"{label}: {line}; the branch holds no such file" for line in scan.flagged]
+        more, more_notes = manifest_problems(view.read(MANIFEST), ctx, locks, vendors)
+        found += [f"{label}: {line}" for line in more]
+        notes += more_notes
+        primary = locks[vendors[0].folder][0] if vendors[0].folder in locks else Lock([], {}, {})
+        for check in DEPS_CHECKS:
+            extra, extra_notes = check(ctx, view, primary)
+            found += [f"{label}: {line}" for line in extra]
+            notes += extra_notes
     return found, notes, locks
 
 
@@ -2121,7 +2180,8 @@ def deps_refresh(ctx: Ctx, args: argparse.Namespace) -> int:
         pinned = pin_row(text, cfg.pin.item)[2]
         scan = scan_ref(ctx.root, pinned, Allow(cfg.allow), folders) if has_commit(ctx.root, pinned) else None
         if not committed and scan is not None and not scan.flagged:
-            held, _ = vendor_problems(ctx, RefView(ctx.root, pinned), lambda folder: scan.trees[folder], overrides, True, vendors, [])
+            with RefView(ctx.root, pinned) as view:
+                held, _ = vendor_problems(ctx, view, lambda folder: scan.trees[folder], overrides, True, vendors, [])
             if not held:
                 print(f"current: deps {pinned} covers {covers}")
                 return 0
