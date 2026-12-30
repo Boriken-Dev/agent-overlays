@@ -516,7 +516,11 @@ def check_wsl(command, name, args, context):
             if text in ("--", "-e", "--exec"):
                 break
             if text in ("--shutdown", "--terminate", "-t"):
-                raise Refused("wsl %s is refused. %s" % (text, stopping))
+                if any(w.text == "WSL_STOP=1" for w in command.words):
+                    return
+                raise Refused("wsl %s is refused. %s When it must stop (it no longer answers, or its disk is to be "
+                              "compacted), tell the other sessions first, then put WSL_STOP=1 in front, in Bash."
+                              % (text, stopping))
     if low == "optimize-vhd":
         raise Refused("Optimize-VHD compacts a virtual disk. " + stopping)
     if low == "diskpart" and "compact" in context.source.lower():

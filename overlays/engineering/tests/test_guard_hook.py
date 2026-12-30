@@ -169,7 +169,8 @@ def test_wsl_stop_refused(tool, command):
     assert "WSL" in judge(tool, command)
 
 
-@params(["wsl -l -v", "wsl -d Fedora -- ls -t", "wsl -e sort -t , x", "echo 'wsl --shutdown'"])
+@params(["wsl -l -v", "wsl -d Fedora -- ls -t", "wsl -e sort -t , x", "echo 'wsl --shutdown'",
+         "WSL_STOP=1 wsl --terminate Fedora", "WSL_STOP=1 wsl.exe --shutdown"])
 def test_wsl_use_allowed(command):
     assert judge("Bash", command) is None
 
