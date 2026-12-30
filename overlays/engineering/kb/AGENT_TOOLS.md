@@ -119,8 +119,6 @@ With no command it only waits for room.
   over. Nothing is ever stopped.
 - The command's exit code is returned; only its output goes to stdout. Exit 1: no room within `--max-wait` (default
   7200), with what runs and what is short; 127: command not found, said at once, without queueing.
-- The state files are those of earlier `build_slot.py` scripts, so old and new callers share one limit and one gate and
-  may run at the same time.
 - `--status` runs nothing, takes no slot and no lock and writes nothing. It prints the heavy builds running (system,
   program, pid, how long, the folder where it can be read, idle ones marked), the callers waiting, in order and since
   when, and what a new build is short of (the ceiling, memory, CPU, disk) beside each measure and its limit. It samples

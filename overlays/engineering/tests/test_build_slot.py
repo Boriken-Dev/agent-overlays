@@ -29,70 +29,19 @@ build_slot = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = build_slot
 _spec.loader.exec_module(build_slot)
 
-# The gate protocol of the earlier script, verbatim in behaviour: `mkdir <dir>/gate`, a `pid` file, takeover of a
-# gate whose holder exited, release only by the pid that wrote it. `hold` takes it and sleeps; `leave` takes it and
-# exits without releasing; `try` takes it once and says whether it did.
-LEGACY = '''
-import ctypes, os, pathlib, sys, time
-GATE = pathlib.Path(os.environ.get("LOCALAPPDATA", str(pathlib.Path.home()))) / "build_slot" / "gate"
-
-def alive(pid):
-    if os.name != "nt":
-        try:
-            os.kill(pid, 0)
-            return True
-        except OSError:
-            return False
-    kernel = ctypes.windll.kernel32
-    handle = kernel.OpenProcess(0x1000, False, pid)
-    if not handle:
-        return False
-    code = ctypes.c_ulong()
-    ok = kernel.GetExitCodeProcess(handle, ctypes.byref(code))
-    kernel.CloseHandle(handle)
-    return bool(ok) and code.value == 259
-
-def take_gate():
-    GATE.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        GATE.mkdir()
-    except FileExistsError:
-        try:
-            holder = int((GATE / "pid").read_text())
-        except (OSError, ValueError):
-            if time.time() - GATE.stat().st_mtime > 30:
-                return take_over()
-            return False
-        return take_over() if not alive(holder) else False
-    (GATE / "pid").write_text(str(os.getpid()))
-    return True
-
-def take_over():
-    release_gate(force=True)
-    return take_gate()
-
-def release_gate(force=False):
-    try:
-        if force or int((GATE / "pid").read_text()) == os.getpid():
-            (GATE / "pid").unlink(missing_ok=True)
-            GATE.rmdir()
-    except (OSError, ValueError):
-        pass
-
-mode = sys.argv[1]
-if mode == "try":
-    got = take_gate()
-    print("took" if got else "busy", flush=True)
-    release_gate()
-elif mode == "hold":
-    assert take_gate()
-    print("held", flush=True)
-    time.sleep(float(sys.argv[2]))
-    release_gate()
-elif mode == "leave":
-    assert take_gate()
-    print("left", flush=True)
-'''
+# Another process that takes the gate: `hold` keeps it for a while, `leave` exits without releasing it.
+HOLDER = """
+import os, sys, time
+sys.path.insert(0, %r)
+import _slots
+slot = _slots.Slot(_slots.SlotConfig(), lister=lambda: [])
+assert slot.take_gate()
+print("held", flush=True)
+if sys.argv[1] == "leave":
+    os._exit(0)
+time.sleep(1.5)
+slot.release_gate()
+""" % str(Path(_slots.__file__).parent)
 
 
 @pytest.fixture
@@ -100,20 +49,11 @@ def slot_dir(tmp_path):
     return tmp_path / "localappdata" / "build_slot"
 
 
-@pytest.fixture
-def legacy(tmp_path):
-    path = tmp_path / "legacy_gate.py"
-    path.write_text(LEGACY, encoding="utf-8")
-    return path
-
-
-def legacy_run(legacy, *argv, wait=True):
-    env = dict(os.environ)  # LOCALAPPDATA is the test's, from conftest
-    proc = subprocess.Popen([sys.executable, str(legacy), *argv], stdout=subprocess.PIPE, text=True, env=env)
-    if wait:
-        out, _ = proc.communicate(timeout=60)
-        return out.strip()
-    assert proc.stdout.readline().strip() in ("held", "left")
+def other_process(tmp_path, mode):
+    script = tmp_path / "holder.py"
+    script.write_text(HOLDER, encoding="utf-8")
+    proc = subprocess.Popen([sys.executable, str(script), mode], stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline().strip() == "held"
     return proc
 
 
@@ -532,70 +472,28 @@ def test_the_lock_path_is_configured_or_beside_the_slots(tmp_path, monkeypatch):
     assert _slots.lock_path(agent_tools.load(None, local=tmp_path / "none.toml")).name == "agent_gate.lock"
 
 
-# --- old and new callers at the same time ----------------------------------------------------------------------
+# --- callers in several processes ------------------------------------------------------------------------------
 
 
-def test_a_gate_held_by_the_old_script_keeps_the_new_command_out(slot_dir, legacy):
-    holder = legacy_run(legacy, "hold", "1.5", wait=False)
+def test_a_gate_another_process_holds_is_waited_for(slot_dir, tmp_path):
+    holder = other_process(tmp_path, "hold")
     try:
         slot, _ = make_slot(dir=slot_dir)
         assert slot.take_gate() is False
-        started = time.monotonic()
         assert slot.run([sys.executable, "-c", "pass"], every=0.1, settle=0, poll=0.05) == 0
-        assert time.monotonic() - started > 0.5  # it waited for the old script to leave
+        assert holder.poll() is not None or not (slot_dir / "gate").exists()
     finally:
         holder.wait(timeout=30)
     assert not (slot_dir / "gate").exists()
 
 
-def test_a_gate_held_by_the_new_command_keeps_the_old_script_out(slot_dir, legacy):
-    slot, _ = make_slot(dir=slot_dir)
-    assert slot.take_gate() is True
-    try:
-        assert legacy_run(legacy, "try") == "busy"
-    finally:
-        slot.release_gate()
-    assert legacy_run(legacy, "try") == "took"
-    assert not (slot_dir / "gate").exists()
-
-
-def test_a_gate_the_old_script_left_behind_is_taken_over(slot_dir, legacy):
-    assert legacy_run(legacy, "leave") == "left"
+def test_a_gate_an_ended_process_left_behind_is_taken_over(slot_dir, tmp_path):
+    other_process(tmp_path, "leave").wait(timeout=30)
     assert (slot_dir / "gate" / "pid").exists()
     slot, _ = make_slot(dir=slot_dir)
     assert slot.take_gate() is True
     assert int((slot_dir / "gate" / "pid").read_text()) == os.getpid()
     slot.release_gate()
-
-
-def test_a_gate_the_new_command_left_behind_is_taken_over_by_the_old_script(slot_dir, legacy, tmp_path):
-    script = tmp_path / "leave_new.py"
-    script.write_text(
-        "import sys, pathlib\nsys.path.insert(0, %r)\nimport _slots\n"
-        "s = _slots.Slot(_slots.SlotConfig(), lister=lambda: [])\nassert s.take_gate()\n"
-        % str(Path(_slots.__file__).parent), encoding="utf-8")
-    subprocess.run([sys.executable, str(script)], check=True)
-    assert (slot_dir / "gate" / "pid").exists()
-    assert legacy_run(legacy, "try") == "took"
-
-
-def test_the_old_script_and_the_new_command_run_at_once_on_one_slot_directory(slot_dir, legacy):
-    """BUILD_SLOT_LEGACY, when set, names the earlier build_slot.py: it then runs for real, beside the new
-    command, on the test's own slot directory and with a limit no machine reaches. Otherwise the stand-in holds
-    the gate the way that script does."""
-    slot_dir.mkdir(parents=True)
-    (slot_dir / "limit").write_text("1000\n", encoding="utf-8")
-    old =os.environ.get("BUILD_SLOT_LEGACY")
-    if old and Path(old).is_file():
-        first = subprocess.Popen([sys.executable, "-I", old, "--max-wait", "60", "--every", "1", "--settle", "1", "--",
-                                  sys.executable, "-c", "import time; time.sleep(3)"], env=dict(os.environ))
-    else:
-        first = legacy_run(legacy, "hold", "1.5", wait=False)
-    time.sleep(0.5)
-    slot = _slots.Slot(_slots.SlotConfig(), say=lambda m: None)
-    assert slot.run([sys.executable, "-c", "pass"], every=0.2, settle=0, poll=0.1) == 0
-    assert first.wait(timeout=60) == 0
-    assert not (slot_dir / "gate").exists()
 
 
 # --- a lock whose holder is gone -------------------------------------------------------------------------------
