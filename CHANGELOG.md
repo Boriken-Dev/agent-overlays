@@ -18,8 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - release: `build.py flutter precache-check --platform web` also fails when a Flutter that names its web SDK (`bin/internal/flutter_web_sdk.version`) has another one, or no stamp, in `bin/cache/flutter_web_sdk.stamp`.
 - engineering: **Breaking:** closing a plan (`plans status NAME done`) or a record (`records mv` to done, processed and the like) needs evidence: `--commit SHA` on origin's default branch, `--owner "<quote>" --date`, or `--moved-to`. Open progress boxes and `--force` need `--owner`; a record that names a platform, device, live service or CI needs `--verified`; `records add` and `set` no longer set a closing status.
 
+### Removed
+
+- engineering: **Breaking:** `plans migrate` and `decisions migrate`, and the reading of plans and decisions at the root of their folder, of `INDEX.md` and of a `Status:` line: a plan or decision lies in the folder of its status.
+- engineering: `build-slot` no longer promises to share its gate with the script it replaced.
+
 ### Fixed
 
+- private-sync: a pull that fails for another reason than a conflict (a lock another process holds) says what git said.
 - engineering: `build-slot` judges Windows' commit left apart from free memory, with a floor of its own (`commit_floor_gb`: 4 GB where Windows sizes the page file, else the memory floor), and `--status` shows both.
 - engineering: `build-slot` ends at once on a command that is not found, without queueing.
 - engineering: `build-slot` does not count a process over ten minutes old that uses no CPU (Windows, Linux and WSL).

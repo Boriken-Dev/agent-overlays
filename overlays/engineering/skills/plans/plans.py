@@ -11,7 +11,7 @@ Layout::
         completed/<name>.md           or completed/<name>/README.md + ...
 
 Metadata lives in YAML frontmatter (AI6-report style); context and phases live
-after the frontmatter. No ``INDEX.md`` is generated or maintained.
+after the frontmatter.
 """
 
 from __future__ import annotations
@@ -679,20 +679,6 @@ class Plans(LoggingArgs, Cli):
                 _out("%d plans, %d with problems\n" % (len(plans), bad))
             return 1 if bad else 0
 
-    class Migrate(_Base):
-        """Migrate legacy flat plans and body metadata to frontmatter + status folders, removing INDEX.md."""
-
-        _parsername_ = "migrate"
-
-        dry_run: bool = False
-        "Report changes without writing."
-        ("--dry-run",)
-
-        def __call__(self) -> int:
-            res = self.store().migrate(dry_run=self.dry_run)
-            _out(json.dumps(res, indent=2) + "\n")
-            return 0
-
     class Providers(_Base):
         """Show the active plans provider configuration (default: markdown)."""
 
@@ -714,7 +700,7 @@ class Plans(LoggingArgs, Cli):
             return 0
 
     _subcommands_ = [Add, List, Query, Show, Phases, Next, Start, Check, Block, Uncheck,
-                     Note, Set, Edit, PhaseAdd, PhaseRename, PhaseRemove, PhaseSplit, Status, Rm, Validate, Migrate, Providers, PathCmd]
+                     Note, Set, Edit, PhaseAdd, PhaseRename, PhaseRemove, PhaseSplit, Status, Rm, Validate, Providers, PathCmd]
 
 
 if __name__ == "__main__":

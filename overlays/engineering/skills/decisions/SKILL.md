@@ -1,11 +1,11 @@
 ---
 name: decisions
-description: Record, query, decide, supersede, and migrate architectural decisions (`Dnn_<slug>.md`) in status folders (`proposed/`, `decided/`, `superseded/`).
+description: Record, query, decide and supersede architectural decisions (`Dnn_<slug>.md`) in status folders (`proposed/`, `decided/`, `superseded/`).
 ---
 
 # decisions
 
-Use `decisions` (`skills/decisions/decisions.py`) to add, query with SQL, decide, or supersede architectural decisions without maintaining a manual INDEX.md.
+Use `decisions` (`skills/decisions/decisions.py`) to add, query with SQL, decide, or supersede architectural decisions.
 
 ## Running
 

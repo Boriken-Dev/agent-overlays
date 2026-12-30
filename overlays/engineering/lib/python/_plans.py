@@ -12,8 +12,8 @@ Layout::
 
 Metadata lives in YAML frontmatter (``name``, ``title``, ``status``, ``executor``,
 ``created``, ``updated``, ``closed``, ``outcome``, ``held``, plus any extra attrs);
-the Markdown narrative and phases live after the frontmatter. No ``INDEX.md`` is
-maintained.
+the Markdown narrative and phases live after the frontmatter. A Markdown file at the
+root of ``plans/`` is not a plan.
 """
 
 from __future__ import annotations
@@ -44,8 +44,7 @@ from _records import (
 PLANS_DIRNAME = "plans"
 COMPLETED = "completed"
 ON_HOLD = "on-hold"
-INDEX_NAME = "INDEX.md"
-_NOT_PLANS = {INDEX_NAME.lower(), "readme.md"}
+_NOT_PLANS = {"index.md", "readme.md"}
 
 LIVE = ("draft", "ready", "review", "executing")
 STATUSES = LIVE + ("on-hold", "done")
@@ -58,7 +57,6 @@ STATUS_DIRS: "dict[str, str]" = {
     "on-hold": ON_HOLD,
     "done": COMPLETED,
 }
-_DIR_TO_STATUS = {v: k for k, v in STATUS_DIRS.items()}
 
 BOXES = {" ": "pending", "/": "active", "x": "done", "!": "blocked"}
 _SEP = " — "
@@ -99,28 +97,8 @@ _FALLBACK_TEMPLATE = (
 
 _LOGGER = logging.getLogger("engineering.plans")
 
-_LEGACY_FIELD_MAP = {
-    "Status": "status",
-    "Executor": "executor",
-    "Closed": "closed",
-    "Outcome": "outcome",
-    "Held": "held",
-}
-
-
-# How a status is written; the longer spelling of a pair comes first.
-_STATUS_SPELLINGS = {
-    "draft": "draft", "ready": "ready", "review": "review", "executing": "executing", "on-hold": "on-hold",
-    "on hold": "on-hold", "on_hold": "on-hold", "completed": "done", "complete": "done", "done": "done",
-}
-_STATUS_WORD_RE = re.compile(r"[*_`\s]*(%s)\b" % "|".join(_STATUS_SPELLINGS), re.IGNORECASE)
+_HEAD_FIELDS = {"Executor": "executor", "Closed": "closed", "Outcome": "outcome", "Held": "held"}
 _KEY_LINE_RE = re.compile(r"^[^\s:#-][^\s:]*:(\s|$)")
-
-
-def _status_word(raw: str) -> str:
-    """The status a `Status:` value starts with, or ""."""
-    found = _STATUS_WORD_RE.match(raw)
-    return _STATUS_SPELLINGS[found.group(1).lower()] if found else ""
 
 
 def _loses_frontmatter(text: str) -> bool:
@@ -139,24 +117,21 @@ def _loses_frontmatter(text: str) -> bool:
     return False
 
 
-def _head_fields(lines: "list[str]") -> "list[tuple[int, str, str, bool]]":
-    """The legacy `Status:`, `Executor:`, ... lines before the first `## ` heading as (line, key, value, whole).
-    A value runs on over the lines that follow, up to a blank line, a heading or another field. It is `whole` when
-    the one line holds all of it (and a status says no more than its word): only then may the line be taken out."""
+def _head_fields(lines: "list[str]") -> "dict[str, str]":
+    """The `Executor:`, `Closed:`, `Outcome:` and `Held:` lines above the first `## ` heading: closed plans, which are
+    never rewritten, say it there. A value runs on up to a blank line, a heading or another field."""
     end = next((i for i, line in enumerate(lines) if line.startswith("## ")), len(lines))
-    found = []
+    found: "dict[str, str]" = {}
     for i in range(end):
         match = _FIELD_RE.match(lines[i])
-        if not match or match.group(1) not in _LEGACY_FIELD_MAP:
+        if not match or match.group(1) not in _HEAD_FIELDS:
             continue
-        key = _LEGACY_FIELD_MAP[match.group(1)]
         parts = [match.group(2).strip()]
         for line in lines[i + 1:end]:
             if not line.strip() or line.startswith("#") or _FIELD_RE.match(line):
                 break
             parts.append(line.strip())
-        whole = len(parts) == 1 and bool(parts[0]) and (key != "status" or parts[0].lower() in _STATUS_SPELLINGS)
-        found.append((i, key, " ".join(p for p in parts if p), whole))
+        found.setdefault(_HEAD_FIELDS[match.group(1)], " ".join(part for part in parts if part))
     return found
 
 
@@ -174,26 +149,6 @@ def _prose_lines(lines):
 def slugify(text: str) -> str:
     """A plan's name from free text: lowercase snake_case."""
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
-
-
-def _is_plan_file(path: Path) -> bool:
-    """Whether a file says it is a plan: a status or executor, in the frontmatter or above the sections, or a
-    Progress section. Asked only at the plans root, where queues and notes also live."""
-    try:
-        meta, body, _ = parse_frontmatter(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError):
-        return False
-    if "status" in meta or "executor" in meta:
-        return True
-    head = True
-    for line in body.splitlines():
-        if line.startswith("## "):
-            head = False
-            if line[3:].strip() == SECTIONS["progress"]:
-                return True
-        elif head and line.startswith(("Status:", "Executor:")):
-            return True
-    return False
 
 
 def plans_dir(given: Path) -> Path:
@@ -231,23 +186,6 @@ class Item:
         return text + (_SEP + self.note if self.note else "")
 
 
-def _split_legacy_head_fields(lines: "list[str]") -> "tuple[dict[str, str], list[str]]":
-    """Take out the head field lines that hold their whole value; every other line stays as it is."""
-    taken = {i: (key, value) for i, key, value, whole in _head_fields(lines) if whole}
-    cleaned: "list[str]" = []
-    removed = False
-    for i, line in enumerate(lines):
-        if i in taken:
-            removed = True
-            continue
-        # Only the blank lines a removal brought together are joined.
-        if removed and not line.strip() and cleaned and not cleaned[-1].strip():
-            continue
-        removed = removed and not line.strip()
-        cleaned.append(line)
-    return dict(taken.values()), cleaned
-
-
 class Plan:
     """One plan (``<status>/<name>.md`` or ``<status>/<name>/README.md`` + extras)."""
 
@@ -259,7 +197,7 @@ class Plan:
         *,
         meta: "Optional[dict[str, Any]]" = None,
         extras: "Optional[list[Path]]" = None,
-        folder_status: str = "",
+        folder_status: str,
         lossy: bool = False,
     ):
         self.path = Path(path)
@@ -269,40 +207,28 @@ class Plan:
         self.name = name
         self.meta: "dict[str, Any]" = dict(meta or {})
         self.extras: "list[Path]" = list(extras or [])
-        # The status folder the plan sits in; empty for a legacy plan at the root, whose frontmatter still says it.
-        self.folder_status = folder_status
         # The name is the file's and the status the folder's: neither is kept in the frontmatter.
+        self.folder_status = folder_status
         self.meta.pop("name", None)
-        if folder_status:
-            self.meta.pop("status", None)
+        self.meta.pop("status", None)
 
     @property
     def is_complex(self) -> bool:
         return self.path.name.lower() == "readme.md"
 
     @classmethod
-    def load(cls, path: Path, name: str, *, default_status: str = "", folder_status: str = "") -> "Plan":
+    def load(cls, path: Path, name: str, *, folder_status: str) -> "Plan":
         path = Path(path)
         text = path.read_text(encoding="utf-8-sig")
-        meta, body, had_fm = parse_frontmatter(text, typed=True)
+        meta, body, _ = parse_frontmatter(text, typed=True)
         body_lines = body.splitlines()
-        legacy, cleaned_lines = _split_legacy_head_fields(body_lines)
-        for k, v in legacy.items():
-            if v and not meta.get(k):
-                meta[k] = v
-        says_status = any(key == "status" for _, key, _, _ in _head_fields(body_lines))
-        if not folder_status and not meta.get("status") and default_status and not says_status:
-            meta["status"] = default_status
         # The title is the `# ` heading; frontmatter holds one only for a plan that has no heading.
-        if any(line.startswith("# ") for line in cleaned_lines):
+        if any(line.startswith("# ") for line in body_lines):
             meta.pop("title", None)
-        if had_fm:
-            # Keep body lines clean without duplicate legacy fields
-            body_lines = cleaned_lines
         extras: "list[Path]" = []
         if path.name.lower() == "readme.md":
             for item in sorted(path.parent.rglob("*.md")):
-                if item == path or item.name.lower() == INDEX_NAME.lower():
+                if item == path or item.name.lower() == "index.md":
                     continue
                 if "reviews" in item.relative_to(path.parent).parts:
                     continue
@@ -312,22 +238,15 @@ class Plan:
 
     def render(self) -> str:
         meta = dict(self.meta)
-        meta.pop("name", None)
-        if self.folder_status:
-            meta.pop("status", None)
-        elif self.status:
-            meta["status"] = self.status
-        _, cleaned = _split_legacy_head_fields(self.lines)
-        if any(line.startswith("# ") for line in cleaned):
+        if any(line.startswith("# ") for line in self.lines):
             meta.pop("title", None)
-        body = "\n".join(cleaned).rstrip("\n") + "\n"
+        body = "\n".join(self.lines).rstrip("\n") + "\n"
         return render_frontmatter(meta, body, key_order=_PLAN_KEY_ORDER)
 
     def save(self) -> None:
         if self.lossy:
             raise _fail("%s: a frontmatter value runs over more than one line, which rewriting would lose; "
                         "put it on one line in %s" % (self.name, self.path))
-        _, self.lines = _split_legacy_head_fields(self.lines)
         write_text_lf(self.path, self.render())
 
     # -- metadata -------------------------------------------------------------
@@ -341,46 +260,44 @@ class Plan:
             return str(self.meta["title"])
         return self.name
 
+    @property
+    def fields(self) -> "dict[str, Any]":
+        """The frontmatter, with what only the lines above the sections say."""
+        said = _head_fields(self.lines)
+        if self.folder_status not in ("done", "on-hold"):
+            said = {k: v for k, v in said.items() if k == "executor"}
+        return {**said, **{k: v for k, v in self.meta.items() if v not in (None, "")}}
+
     def field(self, key: str) -> str:
-        lk = key.lower()
-        if lk in self.meta and self.meta[lk] not in (None, ""):
-            return str(self.meta[lk])
-        if key in self.meta and self.meta[key] not in (None, ""):
-            return str(self.meta[key])
-        return next((value for _, name, value, _ in _head_fields(self.lines) if name == lk), "")
+        fields = self.fields
+        return str(fields.get(key.lower(), fields.get(key, "")))
 
     def set_field(self, key: str, value: Optional[str]) -> None:
-        lk = key.lower()
         if value is None:
-            self.meta.pop(lk, None)
+            self.meta.pop(key.lower(), None)
             self.meta.pop(key, None)
         else:
-            self.meta[lk] = value
-        # Remove a legacy line in the body; one that says more than a value stays.
-        drop = {i for i, name, _, whole in _head_fields(self.lines) if whole and name == lk}
-        self.lines = [line for i, line in enumerate(self.lines) if i not in drop]
+            self.meta[key.lower()] = value
 
     @property
     def status(self) -> str:
-        if self.folder_status:
-            # A sub-plan has no folder of its own: what closed or parked it is in its frontmatter.
-            if "/" in self.name and self.folder_status != "done":
-                if self.meta.get("closed"):
-                    return "done"
-                if self.meta.get("held"):
-                    return "on-hold"
-            return self.folder_status
-        raw = self.field("status")
-        return (_status_word(raw) or raw.split()[0].lower()) if raw else ""
+        # A sub-plan has no folder of its own: what closed or parked it is in its frontmatter.
+        if "/" in self.name and self.folder_status != "done":
+            if self.meta.get("closed"):
+                return "done"
+            if self.meta.get("held"):
+                return "on-hold"
+        return self.folder_status
 
     def head_text(self) -> str:
         """Frontmatter + title summary for `show --section head` and `next`."""
         meta_lines = ["---"]
+        fields = self.fields
         for k in _PLAN_KEY_ORDER:
-            v = self.meta.get(k)
+            v = fields.get(k)
             if v not in (None, "", []):
                 meta_lines.append("%s: %s" % (k, v))
-        for k, v in self.meta.items():
+        for k, v in fields.items():
             if k not in _PLAN_KEY_ORDER and v not in (None, "", []):
                 meta_lines.append("%s: %s" % (k, v))
         meta_lines.append("---")
@@ -688,7 +605,7 @@ class Plan:
 
     def as_dict(self) -> "dict[str, Any]":
         done, total = self.counts()
-        out = dict(self.meta)
+        out = self.fields
         out.update({
             "name": self.name,
             "path": str(self.path),
@@ -706,7 +623,7 @@ class Plan:
 
     def to_record(self, root: Path) -> Record:
         done, total = self.counts()
-        meta = dict(self.meta)
+        meta = self.fields
         meta.update({
             "name": self.name,
             "title": self.title,
@@ -731,8 +648,6 @@ class Plan:
             found.append("a frontmatter value runs over more than one line")
         if not any(line.startswith("# ") for line in self.lines) and not self.meta.get("title"):
             found.append("no `# <title>` line or `title` frontmatter")
-        if self.status not in STATUSES:
-            found.append("Status %r is not one of: %s" % (self.status, ", ".join(STATUSES)))
         if not self.field("executor"):
             found.append("no `executor` field")
         order = [line[3:].strip() for line in self.lines if line.startswith("## ")]
@@ -774,60 +689,41 @@ class PlansStore:
         folder = STATUS_DIRS.get(status, status)
         return self.root / folder if folder else self.root
 
-    def _scan_base(self, base: Path, *, default_status: str = "", folder_status: str = "") -> "list[Plan]":
+    def _scan_base(self, base: Path, folder_status: str) -> "list[Plan]":
         if not base.is_dir():
             return []
-        at_root = base == self.root
         found: "list[Plan]" = []
+
+        def load(path: Path, name: str) -> bool:
+            try:
+                found.append(Plan.load(path, name, folder_status=folder_status))
+            except UnicodeDecodeError:
+                _LOGGER.warning("skipping %s: not UTF-8", path)
+                return False
+            return True
+
         for entry in sorted(base.iterdir(), key=lambda p: p.name.lower()):
-            if entry.name.startswith(".") or entry.name.startswith("_"):
+            if entry.name.startswith((".", "_")):
                 continue
             if entry.is_file():
-                if entry.suffix.lower() != ".md" or entry.name.lower() in _NOT_PLANS:
+                if entry.suffix.lower() == ".md" and entry.name.lower() not in _NOT_PLANS:
+                    load(entry, entry.stem)
+            elif entry.name not in ("reviews", "archive") and (entry / "README.md").is_file():
+                name = entry.name[:-3] if entry.name.endswith(".md") else entry.name
+                if not load(entry / "README.md", name):
                     continue
-                if at_root and not _is_plan_file(entry):
-                    continue
-                try:
-                    plan = Plan.load(entry, entry.stem, default_status=default_status, folder_status=folder_status)
-                except UnicodeDecodeError:
-                    _LOGGER.warning("skipping %s: not UTF-8", entry)
-                    continue
-                found.append(plan)
-                # Legacy sub-plans beside flat <name>.md
-                sub_dir = base / entry.stem
-                if sub_dir.is_dir() and sub_dir.name not in tuple(STATUS_DIRS.values()) + ("reviews",):
-                    for sub in sorted(sub_dir.glob("*.md")):
-                        if sub.name.lower() in _NOT_PLANS or sub.name.startswith("_"):
-                            continue
-                        found.append(Plan.load(sub, "%s/%s" % (entry.stem, sub.stem), default_status=plan.status, folder_status=plan.folder_status))
-            elif entry.is_dir():
-                if entry.name in tuple(STATUS_DIRS.values()) or entry.name in ("reviews", "archive"):
-                    continue
-                readme = entry / "README.md"
-                if readme.is_file() and (not at_root or _is_plan_file(readme)):
-                    pname = entry.name[:-3] if entry.name.endswith(".md") else entry.name
-                    try:
-                        plan = Plan.load(readme, pname, default_status=default_status, folder_status=folder_status)
-                    except UnicodeDecodeError:
-                        _LOGGER.warning("skipping %s: not UTF-8", readme)
-                        continue
-                    found.append(plan)
-                    for sub in sorted(entry.glob("*.md")):
-                        if sub.name.lower() in _NOT_PLANS or sub.name.startswith("_"):
-                            continue
-                        found.append(Plan.load(sub, "%s/%s" % (pname, sub.stem), default_status=plan.status, folder_status=plan.folder_status))
+                for sub in sorted(entry.glob("*.md")):
+                    if sub.name.lower() not in _NOT_PLANS and not sub.name.startswith("_"):
+                        load(sub, "%s/%s" % (name, sub.stem))
         return found
 
     def _plans_in_status(self, status: str) -> "list[Plan]":
-        d = self.status_dir(status)
-        return self._scan_base(d, default_status=status, folder_status=status)
+        return self._scan_base(self.status_dir(status), status)
 
     def _in_live_folders(self) -> "list[Plan]":
         found: "list[Plan]" = []
         for st in LIVE:
             found.extend(self._plans_in_status(st))
-        # Also include legacy flat live plans at root during transition
-        found.extend(self._scan_base(self.root, default_status="draft"))
         return found
 
     # A sub-plan closed or parked on its own stays in its parent's folder, and is listed by its own state.
@@ -908,11 +804,6 @@ class PlansStore:
         text = _COMMENT_RE.sub("", text).lstrip("\n")
         meta, body, _ = parse_frontmatter(text, typed=True)
         body_lines = body.splitlines()
-        legacy, body_lines = _split_legacy_head_fields(body_lines)
-        for k, v in legacy.items():
-            if v and not meta.get(k):
-                meta[k] = v
-
         plan = Plan(path, body_lines, slug, meta=meta, folder_status=status)
         plan.meta["created"] = _today()
         if title:
@@ -1072,11 +963,10 @@ class PlansStore:
                 plan.set_field(key, None)
             if status == "on-hold":
                 plan.set_field("held", "%s %s" % (_today(), note))
-        plan.set_field("status", None)
         plan.meta["updated"] = _today()
         plan.save()
         self._move(plan, STATUS_DIRS[status])
-        if "/" not in plan.name or not plan.folder_status:
+        if "/" not in plan.name:
             plan.folder_status = status
         plan.save()
         return plan
@@ -1103,14 +993,8 @@ class PlansStore:
             return
         if dest.exists():
             raise _fail("cannot move %r: %s already exists" % (plan.name, dest))
-        sub_src = plan.path.with_suffix("")
-        sub_dest = dest.with_suffix("")
-        if sub_src.is_dir() and sub_dest.exists():
-            raise _fail("cannot move %r: %s already exists" % (plan.name, sub_dest))
         dest.parent.mkdir(parents=True, exist_ok=True)
         plan.path.replace(dest)
-        if sub_src.is_dir():
-            shutil.move(str(sub_src), str(sub_dest))
         plan.path = dest
 
     def remove(self, name: str, *, force: bool = False) -> Path:
@@ -1151,81 +1035,6 @@ class PlansStore:
             limit=limit,
             table_alias="plans",
         )
-
-    def migrate(self, *, dry_run: bool = False) -> "dict[str, Any]":
-        """Migrate flat plans and legacy body fields to frontmatter + ``plans/<status>/`` and remove ``INDEX.md``."""
-        moved: "list[str]" = []
-        updated: "list[str]" = []
-        removed_index = False
-        skipped: "list[str]" = []
-        top_plans = [p for p in self.all() if "/" not in p.name]
-        for plan in top_plans:
-            if plan.lossy:
-                skipped.append("%s: a frontmatter value runs over more than one line" % plan.name)
-                continue
-            if plan.status and plan.status not in STATUS_DIRS:
-                skipped.append("%s: its status is not one of %s: %r"
-                               % (plan.name, ", ".join(STATUSES), plan.field("status")))
-                continue
-            st = plan.status or "draft"
-            sub_dir = plan.path.with_suffix("")
-            if st == "done" and plan.path.parent.parent == self.root and not plan.is_complex:
-                # A closed plan already in its folder is a record of the past: only the layout may change.
-                if sub_dir.is_dir() and not dry_run:
-                    readme = sub_dir / "README.md"
-                    plan.path.replace(readme)
-                if sub_dir.is_dir():
-                    moved.append("%s -> %s" % (plan.name, sub_dir / "README.md"))
-                continue
-            # From here the folder says the status, so the frontmatter stops saying it.
-            plan.folder_status = st
-            plan.meta.pop("status", None)
-            before = plan.path.read_text(encoding="utf-8-sig")
-            # Promote legacy `<name>.md` + `<name>/` directory into `<name>/README.md`
-            sub_dir = plan.path.with_suffix("")
-            needs_complex = not plan.is_complex and sub_dir.is_dir()
-            dest_folder = STATUS_DIRS[st]
-            target_dir = self.root / dest_folder
-            if plan.is_complex or needs_complex:
-                target_path = target_dir / plan.name / "README.md"
-            else:
-                target_path = target_dir / (plan.name + ".md")
-            rendered = plan.render()
-            if before != rendered or plan.path != target_path:
-                if not dry_run:
-                    plan.save()
-                    if needs_complex:
-                        readme = sub_dir / "README.md"
-                        plan.path.replace(readme)
-                        plan.path = readme
-                    if plan.path != target_path:
-                        self._move(plan, dest_folder)
-                if plan.path != target_path or needs_complex:
-                    moved.append("%s -> %s" % (plan.name, target_path))
-                else:
-                    updated.append(plan.name)
-        idx = self.root / INDEX_NAME
-        if idx.is_file():
-            if not dry_run:
-                idx.unlink()
-            removed_index = True
-        return {"moved": moved, "updated": updated, "skipped": skipped, "removed_index": removed_index,
-                "ignored": self._not_plans()}
-
-    def _not_plans(self) -> "list[str]":
-        """The files at the plans root that are not plans, for `migrate` to name."""
-        if not self.root.is_dir():
-            return []
-        found: "list[str]" = []
-        for entry in sorted(self.root.iterdir(), key=lambda p: p.name.lower()):
-            if entry.name.startswith((".", "_")) or entry.name in tuple(STATUS_DIRS.values()) + ("reviews", "archive"):
-                continue
-            path = entry / "README.md" if entry.is_dir() else entry
-            if path.suffix.lower() != ".md" or entry.name.lower() in _NOT_PLANS or not path.is_file():
-                continue
-            if not _is_plan_file(path):
-                found.append(path.relative_to(self.root).as_posix())
-        return found
 
     def provider_info(self, agents_root: Optional[Path] = None) -> "dict[str, Any]":
         fs = FolderStore(

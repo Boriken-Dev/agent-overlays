@@ -1,6 +1,6 @@
 """Frontmatter-Markdown decisions store backed by ``decisions/<status>/`` folders and ``_records``.
 
-Layout (no ``INDEX.md`` is generated or maintained)::
+Layout::
 
     decisions/
         proposed/<id_or_slug>.md        or proposed/<name>/README.md + extras
@@ -10,8 +10,7 @@ Layout (no ``INDEX.md`` is generated or maintained)::
 Every decision carries YAML frontmatter (``id``, ``name``, ``title``, ``status``,
 ``description``, ``created``, ``updated``, plus optional ``superseded_by``,
 ``amended_by``, ``source``, ``owner``, ``tags``, ...), followed by Markdown rationale
-and context. Legacy flat ``decisions/D*.md`` files remain readable until
-``decisions migrate`` moves them into status folders and removes ``INDEX.md``.
+and context. A Markdown file at the root of ``decisions/`` is not a decision.
 """
 
 from __future__ import annotations
@@ -77,27 +76,9 @@ _DECISION_KEY_ORDER = (
     "source",
     "tags",
 )
-_IGNORE_FILES = {"index.md", "readme.md", "decisions.md"}
 _ID_RE = re.compile(r"^(D\d+)(?:$|[_-])", re.IGNORECASE)
 _HEADING_ID_RE = re.compile(r"^#\s+(?:(D\d+)\s*(?:[—–:-]|\s)\s*)?(.+?)\s*$", re.MULTILINE)
-_STATUS_LINE_RE = re.compile(
-    r"(?:^|\b)(?:Status|State)\s*[:\-]\s*(proposed|decided|accepted|superseded|draft|retired)\b",
-    re.IGNORECASE,
-)
-_SUPERSEDED_BY_RE = re.compile(
-    r"(?:^|\b)superseded\s+by\s+\[?\[?(D\d+)\]?\]?",
-    re.IGNORECASE,
-)
-_AMENDED_BY_RE = re.compile(
-    r"(?:^|\b)amended\s+by\s+\[?\[?(D\d+)\]?\]?",
-    re.IGNORECASE,
-)
 _DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
-_INDEX_HINT_RE = re.compile(
-    r"^\s*-\s*\[([^\]]+)\]\(([^)]+)\)\s*.*?\b(proposed|decided|accepted|superseded)\b",
-    re.IGNORECASE,
-)
-
 
 def fail(msg: str) -> SystemExit:
     return SystemExit("error: %s" % (msg,))
@@ -142,30 +123,13 @@ def _extract_description(meta: "dict[str, Any]", body: str, title: str) -> str:
     return title
 
 
-def _infer_legacy_status(body: str, folder_status: str, index_hint: str = "") -> str:
-    if folder_status in STATUS_DIRS:
-        return folder_status
-    for line in body.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        m = _STATUS_LINE_RE.search(s)
-        if m:
-            raw = m.group(1).lower()
-            # "Status: decided. Amended by [D<nn>]" stays decided even if body mentions superseded elsewhere
-            return _STATUS_ALIASES.get(raw, "decided")
-    if index_hint and index_hint.lower() in _STATUS_ALIASES:
-        return _STATUS_ALIASES[index_hint.lower()]
-    return "decided"
-
-
 @dataclass
 class Decision:
     name: str
     path: Path
     meta: "dict[str, Any]"
     body: str
-    folder_status: str = ""
+    folder_status: str
     is_complex: bool = False
     extras: "list[Path]" = field(default_factory=list)
 
@@ -178,10 +142,7 @@ class Decision:
 
     @property
     def status(self) -> str:
-        if self.folder_status in STATUS_DIRS:
-            return self.folder_status
-        raw = str(self.meta.get("status") or self.folder_status or "decided").strip().lower()
-        return _STATUS_ALIASES.get(raw, raw)
+        return self.folder_status
 
     def _derived(self) -> "dict[str, bool]":
         """Which fields the path or the body already says, so the frontmatter must not repeat them."""
@@ -189,7 +150,7 @@ class Decision:
             "name": True,
             "id": bool(_ID_RE.match(self.name)),
             "title": bool(_HEADING_ID_RE.search(self.body)),
-            "status": self.folder_status in STATUS_DIRS,
+            "status": True,
         }
 
     @property
@@ -209,24 +170,16 @@ class Decision:
         path: Path,
         name: Optional[str] = None,
         *,
-        folder_status: str = "",
+        folder_status: str,
         is_complex: bool = False,
         extras: "Sequence[Path]" = (),
-        index_hint: str = "",
     ) -> "Decision":
         raw = path.read_text(encoding="utf-8-sig")
         meta, body, _ = parse_frontmatter(raw, typed=True)
         stem = name or (path.parent.name if is_complex else path.stem)
         meta.pop("name", None)
         title = _extract_title(stem, body)
-        if folder_status in STATUS_DIRS:
-            meta.pop("status", None)
-        else:
-            st = meta.get("status")
-            if isinstance(st, str) and st.strip():
-                meta["status"] = _STATUS_ALIASES.get(st.strip().lower(), st.strip().lower())
-            else:
-                meta["status"] = _infer_legacy_status(body, folder_status, index_hint=index_hint)
+        meta.pop("status", None)
         desc = _extract_description(meta, body, title)
         if desc:
             meta.setdefault("description", desc)
@@ -235,14 +188,6 @@ class Decision:
             meta["created"] = dm.group(1) if dm else today_iso()
         if "updated" not in meta:
             meta["updated"] = str(meta["created"])
-        if "superseded_by" not in meta:
-            sm = _SUPERSEDED_BY_RE.search(body[:1500])
-            if sm and (folder_status or meta.get("status")) == "superseded":
-                meta["superseded_by"] = sm.group(1).upper()
-        if "amended_by" not in meta:
-            am = _AMENDED_BY_RE.search(body[:1500])
-            if am:
-                meta["amended_by"] = am.group(1).upper()
         return cls(
             name=stem,
             path=path,
@@ -285,7 +230,7 @@ class Decision:
 
 
 class DecisionsStore:
-    """Folder store over ``decisions/<status>/`` with legacy flat file support."""
+    """Folder store over ``decisions/<status>/``."""
 
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
@@ -294,74 +239,33 @@ class DecisionsStore:
         norm = normalize_status(status)
         return self.root / STATUS_DIRS[norm]
 
-    def _scan_dir(
-        self,
-        directory: Path,
-        folder_status: str,
-        index_hints: "dict[str, str]",
-    ) -> "list[Decision]":
+    def _scan_dir(self, folder_status: str) -> "list[Decision]":
+        directory = self.root / STATUS_DIRS[folder_status]
         if not directory.is_dir():
             return []
         found: "list[Decision]" = []
         for entry in sorted(directory.iterdir(), key=lambda p: p.name.lower()):
-            if entry.name.startswith("."):
+            readme = entry / "README.md"
+            if entry.name.startswith(".") or entry.name.lower() == "readme.md":
                 continue
             if entry.is_file() and entry.suffix == ".md":
-                if entry.name.lower() in _IGNORE_FILES:
-                    continue
-                hint = index_hints.get(entry.name, "") or index_hints.get(entry.stem, "")
-                try:
-                    found.append(Decision.load(entry, entry.stem, folder_status=folder_status, index_hint=hint))
-                except UnicodeDecodeError:
-                    _LOGGER.warning("skipping %s: not UTF-8", entry)
-            elif entry.is_dir():
-                if entry.name in STATUS_DIRS.values() and not folder_status:
-                    continue
-                readme = entry / "README.md"
-                if readme.is_file():
-                    extras = [p for p in sorted(entry.rglob("*.md")) if p != readme]
-                    hint = index_hints.get(entry.name, "")
-                    try:
-                        found.append(
-                            Decision.load(
-                                readme,
-                                entry.name,
-                                folder_status=folder_status,
-                                is_complex=True,
-                                extras=extras,
-                                index_hint=hint,
-                            )
-                        )
-                    except UnicodeDecodeError:
-                        _LOGGER.warning("skipping %s: not UTF-8", readme)
+                path, extras = entry, []
+            elif readme.is_file():
+                path, extras = readme, [p for p in sorted(entry.rglob("*.md")) if p != readme]
+            else:
+                continue
+            try:
+                found.append(Decision.load(path, entry.name if path is readme else entry.stem, folder_status=folder_status,
+                                           is_complex=path is readme, extras=extras))
+            except UnicodeDecodeError:
+                _LOGGER.warning("skipping %s: not UTF-8", path)
         return found
 
-    def _index_hints(self) -> "dict[str, str]":
-        idx = self.root / "INDEX.md"
-        if not idx.is_file():
-            return {}
-        hints: "dict[str, str]" = {}
-        try:
-            text = idx.read_text(encoding="utf-8-sig")
-        except UnicodeDecodeError:
-            return {}
-        for line in text.splitlines():
-            m = _INDEX_HINT_RE.match(line)
-            if m:
-                label, target, status = m.group(1).strip(), m.group(2).strip(), m.group(3).lower()
-                hints[Path(target).name] = status
-                hints[Path(target).stem] = status
-                hints[label.upper()] = status
-        return hints
-
     def all(self) -> "list[Decision]":
-        hints = self._index_hints()
         seen: "dict[str, Decision]" = {}
         for st in ("decided", "proposed", "superseded"):
-            for dec in self._scan_dir(self.root / STATUS_DIRS[st], st, hints):
+            for dec in self._scan_dir(st):
                 seen[dec.name] = dec
-        for dec in self._scan_dir(self.root, "", hints):
-            seen.setdefault(dec.name, dec)
         return sorted(seen.values(), key=lambda d: (self._id_sort_key(d.id), d.name.lower()))
 
     @staticmethod
@@ -543,10 +447,8 @@ class DecisionsStore:
             src_dir = dec.path.parent
             dest_subdir = dest_dir / src_dir.name
             if dest_subdir != src_dir:
-                legacy_dir = self.root / src_dir.name
-                if dest_subdir.exists() or (norm == "decided" and legacy_dir != src_dir and legacy_dir.exists()):
-                    existing = dest_subdir if dest_subdir.exists() else legacy_dir
-                    raise fail("cannot move %r: %s already exists" % (dec.name, existing))
+                if dest_subdir.exists():
+                    raise fail("cannot move %r: %s already exists" % (dec.name, dest_subdir))
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 import shutil
                 shutil.move(str(src_dir), str(dest_subdir))
@@ -554,10 +456,8 @@ class DecisionsStore:
         else:
             dest_file = dest_dir / dec.path.name
             if dest_file != dec.path:
-                legacy_file = self.root / dec.path.name
-                if dest_file.exists() or (norm == "decided" and legacy_file != dec.path and legacy_file.exists()):
-                    existing = dest_file if dest_file.exists() else legacy_file
-                    raise fail("cannot move %r: %s already exists" % (dec.name, existing))
+                if dest_file.exists():
+                    raise fail("cannot move %r: %s already exists" % (dec.name, dest_file))
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 dec.path.replace(dest_file)
                 dec.path = dest_file
@@ -646,34 +546,6 @@ class DecisionsStore:
             limit=limit,
             table_alias="decisions",
         )
-
-    def migrate(self, *, dry_run: bool = False) -> "dict[str, Any]":
-        moved: "list[str]" = []
-        updated: "list[str]" = []
-        removed_index = False
-        for dec in self.all():
-            norm = normalize_status(dec.status)
-            dec.folder_status = norm
-            dec.meta.pop("status", None)
-            before = dec.path.read_text(encoding="utf-8-sig")
-            dest_dir = self.status_dir(norm)
-            target_path = (dest_dir / dec.name / "README.md") if dec.is_complex else (dest_dir / dec.path.name)
-            rendered = dec.render()
-            if before != rendered or dec.path != target_path:
-                if not dry_run:
-                    dec.save()
-                    if dec.path != target_path:
-                        self._move_to_status(dec, norm)
-                if dec.path != target_path:
-                    moved.append("%s -> %s" % (dec.name, target_path))
-                else:
-                    updated.append(dec.name)
-        idx = self.root / "INDEX.md"
-        if idx.is_file():
-            if not dry_run:
-                idx.unlink()
-            removed_index = True
-        return {"moved": moved, "updated": updated, "removed_index": removed_index}
 
     def provider_info(self, agents_root: Optional[Path] = None) -> "dict[str, Any]":
         fs = FolderStore(

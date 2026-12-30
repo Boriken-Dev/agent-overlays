@@ -45,14 +45,13 @@ plans list                                        # open and done, with progress
 plans query --select name,status,title,description --where "status='executing'"
 ```
 
-- A `Status:` or `Executor:` line above the first `## ` (the old style) is moved into the frontmatter only when the one
-  line is the whole value, and a status says no more than its word. A line that says more, or runs on, stays in the body
-  as written. A frontmatter value running over several lines is never rewritten: writing is refused, naming the file.
+- `Executor:`, `Closed:`, `Outcome:` and `Held:` lines above the first `## ` are read where the frontmatter does not say
+  it, and stay as written. A frontmatter value running over several lines is never rewritten: writing is refused, naming
+  the file.
 - A sub-plan stays in its parent's folder. Closing or parking it (`plans status PARENT/SUB done ...`, `on-hold -m`) is
   recorded in its own frontmatter: it then shows `[done]` or `[on-hold]` and leaves the live list. A live status reopens
   it, and it shows its parent's.
-- A file at the plans root (the old flat layout) is a plan only when it says so: a `status` or `executor`, or a
-  `## Progress` section. Anything else there (a queue, notes) is left alone; `migrate` lists it under `ignored`.
+- A file at the plans root (a queue, notes) is not a plan.
 - A complex plan is a folder: `README.md`, and each other `.md` in it is a sub-plan. Name an extra that is not one (a design note) with a leading `_` (`_design.md`), or `validate` fails it as a broken plan.
 - `-p` takes one phase and repeats; several phases in one `-p` become a single checkbox.
 - `--body` / `--body-file` replace the whole body (only with `--whole`, never with `--section`). Change a part with `--section S --set`, `--append` or `--replace`; an unknown section is an error that lists the plan's sections.
@@ -75,13 +74,6 @@ Linux desktop, Windows, Android or Waydroid, iOS, a device, a live, real or prod
 word match over its text, earlier resolutions aside) needs `--verified "<where it ran>"` with `--commit`.
 `--verified` also answers a name that is only incidental.
 
+## Checking
 
-Run `plans migrate --dir DIR`, `dotagents findings migrate` and `decisions migrate --dir DIR` (each takes `--dry-run`), then check:
-
-- `plans migrate` reports under `skipped`, and leaves untouched, a plan whose status is not one of the words or whose
-  frontmatter it could not rewrite whole.
-- `plans migrate` reads the status from the old body line, files each plan under `plans/<status>/`, merges a complex plan's parent into its `README.md` and removes `INDEX.md`. A plan already in `completed/` is a record of the past and is left byte for byte as it is (only a legacy `<name>.md` with a `<name>/` directory beside it is moved into `<name>/README.md`). Afterwards a plan that was `executing` with nothing running is still `executing`: set it with `plans status NAME ready -m ...`.
-- `dotagents findings migrate` moves flat files to `active/`, requotes values and removes the `name:` and `status:` lines from every finding's frontmatter (the file name and the folder say them), keeping each file's line endings; `findings add` and `done` no longer write them.
-- `decisions migrate` drops `id`, `name`, `title` and `status` from the frontmatter itself.
-- References to the old paths (`plans/NAME.md`, `findings/SLUG.md`, `INDEX.md`) in notes and other plans are not rewritten; grep for them.
 - `plans validate NAME` checks one plan; with no name it checks every plan and prints `N plans, M with problems` (exit 1 if any). A placeholder is unfilled only when it is one the plan template leaves (`<fact>`, `<paths>`, `<signatures, hints, defaults…>`, `<one line>`, `<observable check>`, `<command>`) or a line that is nothing but one `<…>`; angle brackets in prose, quotes or code spans are not.

@@ -1,4 +1,4 @@
-"""`decisions`: status folders, YAML frontmatter, SQL query, supersede/decide, migrate, no INDEX.md."""
+"""`decisions`: status folders, YAML frontmatter, SQL query, supersede/decide."""
 
 from __future__ import annotations
 
@@ -82,36 +82,11 @@ def test_sql_query_set_and_edit_decisions(tmp_path):
     assert rows == [{"id": _D1, "status": "decided", "area": "cli", "priority": 3}]
 
 
-def test_migrate_legacy_flat_decisions_and_remove_index(tmp_path):
-    root = tmp_path / "decisions"
-    root.mkdir()
-    (root / "INDEX.md").write_text(
-        "# Decisions\n\n- [%s](%s_first.md) — First (2026-11-01, proposed)\n" % (_D1, _D1),
-        encoding="utf-8",
-    )
-    (root / (_D1 + "_first.md")).write_text(
-        "---\ndescription: First choice\n---\n\n# %s — First choice\n\nProvenance: 2026-11-01.\n" % _D1,
-        encoding="utf-8",
-    )
-    (root / (_D2 + "_second.md")).write_text(
-        "# %s — Second choice\n\nStatus: decided. Amended by [%s](%s.md).\n\n**Decision:** Keep it simple.\n"
-        % (_D2, _D3, _D3),
-        encoding="utf-8",
-    )
-    (root / (_D3 + "_old.md")).write_text(
-        "# %s — Old choice\n\nStatus: superseded by %s.\n" % (_D3, _D2),
-        encoding="utf-8",
-    )
-
-    store = _dec.DecisionsStore(root)
-    res = store.migrate()
-    assert res["removed_index"] is True
-    assert not (root / "INDEX.md").exists()
-    assert (root / "proposed" / (_D1 + "_first.md")).is_file()
-    assert (root / "decided" / (_D2 + "_second.md")).is_file()
-    assert (root / "superseded" / (_D3 + "_old.md")).is_file()
-    assert store.require(_D2).meta["amended_by"] == _D3
-    assert store.require(_D3).meta["superseded_by"] == _D2
+def test_only_a_file_in_a_status_folder_is_a_decision(tmp_path):
+    store = _dec.DecisionsStore(tmp_path / "decisions")
+    made = store.add("Names live in files")
+    (store.root / "NOTES.md").write_bytes(b"# Notes\n")
+    assert [d.name for d in store.all()] == [made.name]
     assert store.provider_info(tmp_path)["kind"] == "markdown"
 
 

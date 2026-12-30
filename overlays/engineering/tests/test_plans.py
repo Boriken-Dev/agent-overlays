@@ -1,4 +1,4 @@
-"""`plans`: status-folder layout, YAML frontmatter, complex `<name>/README.md`, SQL query, no INDEX.md."""
+"""`plans`: status-folder layout, YAML frontmatter, complex `<name>/README.md`, SQL query."""
 from __future__ import annotations
 
 import importlib.util
@@ -184,33 +184,13 @@ def test_on_hold_needs_a_reason_and_a_live_status_brings_it_back(store, plan):
     assert not back.field("held")
 
 
-def test_sql_query_set_edit_and_migrate_legacy(store):
-    # Legacy flat plan + legacy INDEX.md
-    store.root.mkdir(parents=True, exist_ok=True)
-    (store.root / "INDEX.md").write_text("# Plans\n", encoding="utf-8")
-    (store.root / "legacy_plan.md").write_text(
-        "# Legacy plan\n\nStatus: ready\nExecutor: code-executor/implemented\n\n"
-        "## Progress\n\n- [ ] Phase 1: fix\n\n## Known Facts & Context\n\n- fact\n\n"
-        "## Phases\n\n### Phase 1: fix\n\n- Files: a.py\n- Guidance: g\n- Why: w\n- Done-when: d\n\n"
-        "## Verification\n\n- pytest -> ok\n\n## Reporting\n\n- h\n",
-        encoding="utf-8",
-    )
-    res = store.migrate()
-    assert res["removed_index"] is True
-    assert not (store.root / "INDEX.md").exists()
-    migrated = store.require("legacy_plan")
-    assert migrated.path == store.root / "ready" / "legacy_plan.md"
-    assert migrated.status == "ready"
-    assert "status" not in migrated.meta
-    assert "status:" not in migrated.path.read_text(encoding="utf-8").split("---\n")[1]
-    assert migrated.meta["executor"] == "code-executor/implemented"
-
-    store.set_attrs("legacy_plan", {"priority": "high"})
+def test_sql_query_set_and_edit(store, plan):
+    store.set_attrs("relay_support", {"priority": "high"})
     cols, rows = store.query(sql="SELECT name, status, priority FROM plans WHERE priority = 'high'")
-    assert rows == [{"name": "legacy_plan", "status": "ready", "priority": "high"}]
+    assert rows == [{"name": "relay_support", "status": "ready", "priority": "high"}]
 
-    store.edit_body("legacy_plan", section="facts", append="- learned something")
-    assert "- learned something" in store.require("legacy_plan").section_text("Known Facts & Context")
+    store.edit_body("relay_support", section="facts", append="- learned something")
+    assert "- learned something" in store.require("relay_support").section_text("Known Facts & Context")
 
 
 def test_review_reports_are_not_plans(store, plan):
@@ -275,15 +255,14 @@ def test_validate_with_no_name_checks_every_plan(tmp_path):
     assert empty.returncode == 0 and "0 plans, 0 with problems" in empty.stdout
 
 
-def test_migrate_leaves_a_plan_already_in_completed_alone(store):
-    done = store.root / "completed"
-    done.mkdir(parents=True)
-    old = "---\nname: old_one\nstatus: done\ncreated: 2026-01-01\n---\n\n# Old\n\nSee <id>.\r\n"
-    with open(done / "old_one.md", "w", encoding="utf-8", newline="") as handle:
-        handle.write(old)
-    res = store.migrate()
-    assert res["moved"] == [] and res["updated"] == []
-    assert (done / "old_one.md").read_bytes() == old.encode("utf-8")
+def test_a_closed_plan_says_its_executor_and_outcome_above_the_sections(store):
+    path = store.root / "completed" / "old_one.md"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"# Old\n\nExecutor: code\nClosed: 2026-01-02\nOutcome: built, and\nreleased\n\n## Progress\n\n- [x] Phase 1: a\n")
+    before = path.read_bytes()
+    _, rows = store.query(sql="SELECT status, executor, closed, outcome FROM plans")
+    assert rows == [{"status": "done", "executor": "code", "closed": "2026-01-02", "outcome": "built, and released"}]
+    assert path.read_bytes() == before
 
 
 def run_cli(tmp_path, *argv):
@@ -539,18 +518,11 @@ def test_next_does_not_call_a_blocked_plan_finished(tmp_path):
     assert "every phase is checked" not in only.stderr and "blocked" in only.stderr
 
 
-def test_a_file_at_the_plans_root_that_is_not_a_plan_is_not_listed(store):
-    store.root.mkdir(parents=True)
-    queue = store.root / "QUEUE.md"
-    queue.write_bytes(b"# Execution queue\n\n1. relay_support\n2. header parsing\n")
+def test_only_a_file_in_a_status_folder_is_a_plan(store, plan):
+    (store.root / "QUEUE.md").write_bytes(b"# Execution queue\n\n1. relay_support\n")
     (store.root / "references").mkdir()
     (store.root / "references" / "README.md").write_bytes(b"# Notes the plans cite\n")
-    (store.root / "old.md").write_bytes(b"# Old\n\nStatus: ready\n")
-    (store.root / "bare.md").write_bytes(b"# Bare\n\n## Progress\n\n- [ ] Phase 1: a\n")
-    assert [p.name for p in store.all()] == ["bare", "old"]
-    res = store.migrate()
-    assert queue.read_bytes().startswith(b"# Execution queue")
-    assert res["ignored"] == ["QUEUE.md", "references/README.md"]
+    assert [p.name for p in store.all()] == ["relay_support"]
 
 
 def test_a_closed_sub_plan_is_done_and_leaves_the_live_list(store, plan):
@@ -601,31 +573,11 @@ DETAILED = ("Status: executing -- Phases 1 and 2 done, plus the engine plumbing\
             "that the second phase needs.\n"
             "Executor: opus for the protocol,\n"
             "sonnet for the rest\n")
-ON_HOLD = ("Status: **ON HOLD 2026-07-31, by the user.** Research is DONE -- four\n"
-           "crates compared.\n")
 
 
 def write_plan(path, head, *, frontmatter=""):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes((frontmatter + "# Title\n\n" + head + "\n" + BODY).encode("utf-8"))
-
-
-def test_migrate_keeps_a_detailed_status_and_a_wrapped_executor(store):
-    write_plan(store.root / "engine.md", DETAILED)
-    write_plan(store.root / "parked.md", ON_HOLD)
-    write_plan(store.root / "unsure.md", "Status: **Parked** until the other change lands\n")
-    unsure = (store.root / "unsure.md").read_bytes()
-    res = store.migrate()
-
-    engine = (store.root / "executing" / "engine.md").read_text(encoding="utf-8")
-    assert DETAILED in engine
-    assert "two blank lines follow\n\n\nand stay" in engine
-    assert ON_HOLD in (store.root / "on-hold" / "parked.md").read_text(encoding="utf-8")
-    assert store.require("engine").status == "executing"
-    assert store.require("parked").status == "on-hold"
-    # A status that is not one of the words is reported and the file left where and as it is.
-    assert (store.root / "unsure.md").read_bytes() == unsure
-    assert [line.split(":")[0] for line in res["skipped"]] == ["unsure"]
 
 
 def test_set_edit_and_status_leave_wrapped_head_lines_in_the_body(store):
@@ -651,15 +603,11 @@ def test_a_frontmatter_the_tool_cannot_keep_is_refused_and_left_alone(store):
         store.set_attrs("rdp", {"priority": "high"})
     with pytest.raises(SystemExit, match="more than one line"):
         store.set_status("rdp", "executing")
-    res = store.migrate()
     assert path.read_bytes() == before
-    assert [line.split(":")[0] for line in res["skipped"]] == ["rdp"]
 
 
 def test_extras_with_a_leading_underscore_are_not_sub_plans(store):
     write_plan(store.root / "ready" / "flat.md", "Executor: code\n")
-    (store.root / "ready" / "flat").mkdir()
-    (store.root / "ready" / "flat" / "_design.md").write_bytes(b"# A design note\n")
     made = store.add("epic", phases=["one"], complex_dir=True)
     (made.path.parent / "_matrix.md").write_bytes(b"# A matrix\n")
     assert sorted(p.name for p in store.all()) == ["epic", "flat"]

@@ -8,7 +8,7 @@ Layout::
         superseded/<Dnn_slug>.md        or superseded/<name>/README.md + extras
 
 Metadata lives in YAML frontmatter (AI6-report style); provenance, rationale, and
-context live after the frontmatter. No ``INDEX.md`` is generated or maintained.
+context live after the frontmatter.
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ def _parse_attrs(pairs: "list[str]") -> "dict[str, Any]":
 
 
 class Decisions(LoggingArgs, Cli):
-    """Add, query, update, edit, decide, supersede, and migrate decisions."""
+    """Add, query, update, edit, decide and supersede decisions."""
 
     _parsername_ = "decisions"
 
@@ -445,20 +445,6 @@ class Decisions(LoggingArgs, Cli):
             _out("removed %s\n" % path)
             return 0
 
-    class Migrate(_Base):
-        """Migrate legacy flat decisions to YAML frontmatter + status folders, removing INDEX.md."""
-
-        _parsername_ = "migrate"
-
-        dry_run: bool = False
-        "Report changes without writing."
-        ("--dry-run",)
-
-        def __call__(self) -> int:
-            res = self.store().migrate(dry_run=self.dry_run)
-            _out(json.dumps(res, indent=2) + "\n")
-            return 0
-
     class Providers(_Base):
         """Show the active decisions provider configuration (default: markdown)."""
 
@@ -481,7 +467,7 @@ class Decisions(LoggingArgs, Cli):
 
     _subcommands_ = [
         Add, List, Query, Show, Set, Edit, Decide, Supersede, Status, Rm,
-        Migrate, Providers, PathCmd,
+        Providers, PathCmd,
     ]
 
 
