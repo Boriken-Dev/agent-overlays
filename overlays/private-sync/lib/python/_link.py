@@ -1137,8 +1137,14 @@ def _pull(target: Path, remote: str, branch: str, *, config_args, auth_env, log)
     the folder) and :class:`_Stopped` is raised."""
     before = _git(target, "rev-parse", "-q", "--verify", "HEAD", capture=True).stdout.strip()
     log("git pull --rebase --autostash %s %s", remote, branch)
-    res = _git(target, "pull", "--rebase", "--autostash", remote, branch, capture=True,
-               config_args=config_args, env=auth_env)
+    # Not `git pull`: it takes the commit from FETCH_HEAD, which two syncs at the same moment both write.
+    ref = "refs/remotes/%s/%s" % (remote, branch)
+    fetch = ("fetch", "-q", "--no-write-fetch-head", remote, "+refs/heads/%s:%s" % (branch, ref))
+    res = _git(target, *fetch, capture=True, config_args=config_args, env=auth_env)
+    if res.returncode and "cannot lock ref" in (res.stderr or ""):
+        res = _git(target, *fetch, capture=True, config_args=config_args, env=auth_env)
+    if res.returncode == 0:
+        res = _git(target, "rebase", "-q", "--autostash", "--fork-point", ref, capture=True)
     undone = True
     if res.returncode and _rebasing(target):
         undone = _git(target, "rebase", "--abort", capture=True).returncode == 0

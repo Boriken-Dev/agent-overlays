@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- private-sync: two syncs of one store at the same moment no longer fail with "Cannot rebase onto multiple branches".
 - private-sync: a pull that fails for another reason than a conflict (a lock another process holds) says what git said.
 - engineering: `build-slot` judges Windows' commit left apart from free memory, with a floor of its own (`commit_floor_gb`: 4 GB where Windows sizes the page file, else the memory floor), and `--status` shows both.
 - engineering: `build-slot` ends at once on a command that is not found, without queueing.

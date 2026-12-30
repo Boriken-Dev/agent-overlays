@@ -66,6 +66,23 @@ def test_uncommitted_work_that_conflicts_with_the_pull_is_put_back(kit):
     assert not (kit.store / "theirs.md").exists()
 
 
+def test_a_fetch_head_another_sync_wrote_is_not_used(kit, monkeypatch):
+    kit.move_origin()
+    theirs = git(kit.origin, "rev-parse", "app")
+    run = _link._git
+
+    def and_another_fetches(target, *args, **kwargs):
+        done = run(target, *args, **kwargs)
+        if args[0] == "fetch":
+            head = git(kit.store, "rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD")
+            assert not Path(head).exists(), "the pull goes through the file every fetch writes"
+        return done
+
+    monkeypatch.setattr(_link, "_git", and_another_fetches)
+    assert sync_agents(kit.store, message="sync: app") == 0
+    assert git(kit.store, "merge-base", "--is-ancestor", theirs, "HEAD") == ""
+
+
 def test_a_pull_that_fails_for_another_reason_says_gits_own(kit):
     put(kit.store, "notes.md", "not committed\n")
     before = heads(kit.store)
