@@ -1156,6 +1156,8 @@ def _pull(target: Path, remote: str, branch: str, *, config_args, auth_env, log)
         if asked:
             log("note: pull of %s skipped/failed (%s)", branch, _pull_failure(res))
             return
+        raise _Stopped("the pull of %s/%s into %s failed and changed nothing: %s; sync again"
+                       % (remote, branch, target, _pull_failure(res)))
     if not undone:
         raise _Stopped("%s could not be rebased onto %s/%s, nor put back as it was; see `git -C %s status` "
                        "and `git -C %s stash list`" % (target, remote, branch, target, target))

@@ -66,6 +66,22 @@ def test_uncommitted_work_that_conflicts_with_the_pull_is_put_back(kit):
     assert not (kit.store / "theirs.md").exists()
 
 
+def test_a_pull_that_fails_for_another_reason_says_gits_own(kit):
+    put(kit.store, "notes.md", "not committed\n")
+    before = heads(kit.store)
+    kit.move_origin()
+    lock = Path(git(kit.store, "rev-parse", "--path-format=absolute", "--git-path", "index.lock"))
+    lock.write_bytes(b"")
+    log = Logger()
+    try:
+        assert sync_agents(kit.store, message="sync: app", logger=log) != 0
+    finally:
+        lock.unlink()
+    assert_as_it_was(kit.store, before)
+    assert "sync again" in log.text and "could not be rebased" not in log.text
+    assert "lock" in log.text or "stash" in log.text
+
+
 def test_a_push_that_raced_and_cannot_be_rebased_leaves_no_rebase(kit):
     put(kit.store, "notes.md", "mine\n")
     kit.move_origin()
