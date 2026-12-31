@@ -36,6 +36,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -1129,12 +1130,42 @@ def _put_back(target: Path, before: str) -> bool:
     return True
 
 
+def _clear_cut_off_rebase(target: Path, log) -> None:
+    """Clear what a git killed at the start of a rebase leaves: a state folder without ``head-name``,
+    which ``rebase --abort`` refuses and which fails every later rebase. The uncommitted work it had
+    set aside goes back into the folder, or stays in the stash list when the files changed since."""
+    out = _git(target, "rev-parse", "--git-path", "rebase-merge", capture=True).stdout or ""
+    state = Path(target) / out.strip()
+    # A minute, since another sync's rebase looks the same for a moment as it starts.
+    if not out.strip() or not state.is_dir() or (state / "head-name").exists() \
+            or time.time() - state.stat().st_mtime < 60:
+        return
+    kept = state / "autostash"
+    commit = kept.read_text(encoding="utf-8").strip() if kept.is_file() else ""
+    if _git(target, "rebase", "--quit", capture=True).returncode:
+        return
+    log("note: cleared a rebase that was cut off as it started")
+    if not commit:
+        return
+    if _git(target, "diff", "--quiet", commit, capture=True).returncode:
+        base = _git(target, "rev-parse", commit + "^1", "HEAD", capture=True).stdout.split()
+        if len(set(base)) != 1 or _git(target, "stash", "apply", "-q", commit, capture=True).returncode:
+            log("note: the work it had set aside is in `git -C %s stash list` (%s)", target, commit[:9])
+            return
+    for line in (_git(target, "stash", "list", "--format=%gd %H", capture=True).stdout or "").splitlines():
+        entry, _, found = line.partition(" ")
+        if found == commit:
+            _git(target, "stash", "drop", "-q", entry, capture=True)
+            return
+
+
 def _pull(target: Path, remote: str, branch: str, *, config_args, auth_env, log) -> None:
     """Rebase what ``target`` has checked out onto ``branch`` of ``remote``.
 
     A remote that cannot be reached, or has no such branch, is said and is no failure. When the two
     cannot be put together the pull is undone (no rebase in progress, the uncommitted work back in
     the folder) and :class:`_Stopped` is raised."""
+    _clear_cut_off_rebase(target, log)
     before = _git(target, "rev-parse", "-q", "--verify", "HEAD", capture=True).stdout.strip()
     log("git pull --rebase --autostash %s %s", remote, branch)
     # Not `git pull`: it takes the commit from FETCH_HEAD, which two syncs at the same moment both write.

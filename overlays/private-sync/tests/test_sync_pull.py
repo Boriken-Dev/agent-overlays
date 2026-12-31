@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -118,6 +119,38 @@ def test_a_rebase_somebody_left_in_progress_is_not_committed_on(kit):
     assert sync_agents(kit.store, message="sync: app", logger=log) != 0
     assert heads(kit.store) == before and "rebase" in log.text
     assert "UU notes.md" in git(kit.store, "status", "--porcelain")
+
+
+def cut_off_rebase(store, age=3600):
+    """What git leaves when it is killed right after it set the uncommitted work aside."""
+    commit = git(store, "stash", "create")
+    state = store / git(store, "rev-parse", "--git-path", "rebase-merge")
+    state.mkdir()
+    (state / "autostash").write_bytes(commit.encode() + b"\n")
+    os.utime(state, (time.time() - age,) * 2)
+    return state
+
+
+@pytest.mark.parametrize("in_folder", [None, "mine\n", "newer\n"], ids=["reset", "untouched", "changed"])
+def test_a_rebase_cut_off_as_it_started_is_cleared_and_its_work_kept(kit, in_folder):
+    put(kit.store, "notes.md", "mine\n")
+    state = cut_off_rebase(kit.store)
+    git(kit.store, "checkout", "-q", "--", "notes.md")
+    if in_folder:
+        put(kit.store, "notes.md", in_folder)
+    log = Logger()
+    assert sync_agents(kit.store, message="sync: app", logger=log) == 0, log.text
+    assert not state.exists()
+    assert git(kit.store, "show", "origin/app:notes.md") == (in_folder or "mine\n").strip()
+    stashed = git(kit.store, "stash", "list")
+    assert ("stash list" in log.text and stashed) if in_folder == "newer\n" else stashed == ""
+
+
+def test_a_rebase_that_may_just_be_starting_is_left_alone(kit):
+    put(kit.store, "notes.md", "mine\n")
+    state = cut_off_rebase(kit.store, age=0)
+    _link._clear_cut_off_rebase(kit.store, Logger().info)
+    assert (state / "autostash").is_file()
 
 
 def test_a_detached_head_is_not_pulled_and_that_is_said(kit):
