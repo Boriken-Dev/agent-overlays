@@ -1,4 +1,4 @@
-"""lib/python/sitecustomize.py: a layered venv's Python refuses ``-``."""
+"""lib/python/sitecustomize.py: a layered venv's Python refuses ``-`` and writes UTF-8."""
 import os
 import subprocess
 import sys
@@ -41,6 +41,23 @@ def test_other_runs_allowed(layered, tmp_path):
     script.write_text("print('ran')\n", encoding="utf-8")
     for args in (["-I", str(script)], ["-I", "-c", "print('ran')"]):
         assert run(layered[0], *args).stdout == "ran\n"
+
+
+def test_output_is_utf8(layered, tmp_path):
+    script = tmp_path / "s.py"
+    script.write_text("import sys\nfor s in (sys.stdout, sys.stderr): print('\\u0179\\u011b\\udc80', file=s)\n",
+                      encoding="utf-8")
+    done = subprocess.run([layered[0], "-I", str(script)], capture_output=True, timeout=60)
+    want = "\u0179\u011b\\udc80"
+    assert done.returncode == 0, done.stderr
+    assert [out.decode("utf-8").rstrip() for out in (done.stdout, done.stderr)] == [want, want]
+
+
+def test_pythonioencoding_still_decides(layered, tmp_path):
+    script = tmp_path / "s.py"
+    script.write_text("import sys\nimport codecs; print(codecs.lookup(sys.stdout.encoding).name)\n", encoding="utf-8")
+    env = dict(os.environ, PYTHONIOENCODING="latin-1")
+    assert run(layered[0], str(script), env=env).stdout.strip() == "iso8859-1"
 
 
 def test_outside_a_layered_venv_only_passes_on(tmp_path):

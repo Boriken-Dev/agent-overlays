@@ -1,5 +1,5 @@
-"""Stops a shared agents venv's Python from running a script read from standard input (``python -``),
-which with no input loops as a REPL and fills the disk.
+"""Start-up of a shared agents venv's Python: it refuses a script read from standard input
+(``python -``), which with no input loops as a REPL and fills the disk, and it writes UTF-8.
 
 Python imports this module at start-up, under ``-I`` too, where the venv's ``.pth`` puts this folder
 on the path. Elsewhere (this folder on ``PYTHONPATH``) it only passes on to the ``sitecustomize`` it
@@ -29,6 +29,16 @@ def _refuse_stdin():
         os._exit(2)  # SystemExit during start-up is reported as a broken interpreter
 
 
+def _write_utf8():
+    """UTF-8 on stdout and stderr: in a pipe Windows picks the ANSI code page, and a character outside it
+    ends the script with UnicodeEncodeError. ``PYTHONIOENCODING`` still decides where it is read."""
+    if not _managed_venv() or (os.environ.get("PYTHONIOENCODING") and not sys.flags.ignore_environment):
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):  # None under pythonw
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def _run_hidden():
     """Import the next ``sitecustomize`` on the path, which this one stands in front of."""
     from importlib.machinery import PathFinder
@@ -42,4 +52,5 @@ def _run_hidden():
 
 
 _refuse_stdin()
+_write_utf8()
 _run_hidden()
